@@ -345,3 +345,7 @@ tests/           unit + end-to-end tests
 scripts/         dev tools (check_cpp_extractor.py: compare cpp.py against libclang)
 examples/        synthetic dataset and demo target
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
