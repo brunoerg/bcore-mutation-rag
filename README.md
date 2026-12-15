@@ -93,6 +93,31 @@ python -m mutant_rag validate --input mutants.json \
  --test-cmd  "build/bin/test_bitcoin --run_test=mempool_tests"
 ```
 
+### Incremental mutation testing for a PR or diff
+
+`pr` mutates only what a change touches. It diffs `merge-base(--base, --head)..--head`, maps the
+hunks to the C++ functions they fall in (in the head version), and runs retrieval and generation
+once per function. Claude is shown the changed lines, and any mutant whose edit isn't on a changed
+line (or within `--context-lines`) is rejected as `outside_pr_diff`. Sources are read with
+`git show`, so the PR doesn't need to be checked out.
+
+```bash
+git -C ~/src/bitcoin fetch origin pull/12345/head:pr-12345
+python -m mutant_rag pr --repo ~/src/bitcoin --base origin/master --head pr-12345 \
+       --n-mutants 3 [--context-lines 1] [--path 'src/wallet/*'] [--max-functions 20] [--dry-run] \
+       --out pr_mutants.json
+python -m mutant_rag validate --input pr_mutants.json --build-cmd "..." --test-cmd "..."
+```
+
+* Only production C++ under `src/` is mutated by default; `--include-tests` adds test, bench and
+  fuzz sources. Vendored subtrees are always skipped. Changed lines outside any function
+  (declarations, globals) are reported but not mutated.
+* New functions count as fully changed. A pure deletion marks the lines on either side of it.
+* The PR's own commits are always excluded from retrieval.
+* The output holds every function's target, changed lines, retrieval results and mutants in one
+  file. `validate` reads `pr.head_commit` from it, so one baseline build covers the whole PR.
+  Each function's prompt and raw response go under `runs/<id>_pr_*/functions/`.
+
 `--file` must identify one function. Pass `--function NAME` or `--line N` when the file defines
 several. A file with exactly one function, or with no recognizable function at all, is used as-is.
 With `--line`, a target too long for the embedder's input is embedded around that line instead of
@@ -237,8 +262,8 @@ whitespace-insensitive match with re-indentation. Candidates are rejected and ke
 `reject_reason` when the snippet is not found or is ambiguous, the change is a no-op or
 comment/whitespace-only, it only touches logging/printing statements (`LogPrintf`, `LogDebug`,
 `LogInfo`, …, `printf`, `std::cout`/`std::cerr`; log output isn't tested, so these mutants are
-noise, and the prompt also tells Claude not to produce them), it exceeds `--max-changed-lines` (default 3), it duplicates another
-mutant, or it cites no retrieved historical bug.
+noise, and the prompt also tells Claude not to produce them), it exceeds `--max-changed-lines` (default 3), it misses the changed
+lines (`pr` only), it duplicates another mutant, or it cites no retrieved historical bug.
 
 **Validation** never touches the main checkout. It creates `git worktree add --detach` worktrees
 under a temp directory, runs `git apply --check` and then `git apply`, and runs your build and
@@ -270,6 +295,7 @@ Every command writes `runs/<UTC-timestamp>_<command>_<id>/`:
 | `generation_meta.json` | system prompt, JSON schema, backend config (`llm_config`) and argv, CLI `--version`, models used, prompt sha256 |
 | `llm_response.json` | raw CLI response (JSON, or parsed JSONL events for codex/opencode) |
 | `mutants.json`, `patches/*.patch` | all candidates, including rejected ones with reasons |
+| `pr.json`, `functions/<n>_<file>_<fn>/*` | `pr` only: diff range, skipped files, and per-function target/retrieval/prompt/response |
 | `validation.json`, `logs/<mutant>/*.log` | per-mutant outcomes, full build/test logs, baseline, checkout fingerprint check |
 
 Seeds (`--seed`, default 1337) are applied to Python, NumPy and torch. None of the agent CLIs expose a
@@ -337,6 +363,7 @@ mutant_rag/
   codex_cli.py   `codex exec` backend
   opencode_cli.py `opencode run` backend
   generation.py  prompt, JSON schema, snippet→patch post-processing
+  pr.py          diff → changed functions/lines for incremental (PR) mutation testing
   validation.py  worktree-based apply/build/test
   provenance.py  run directories, seeds, environment snapshot
   synthetic.py   synthetic dataset (tests/demos)
