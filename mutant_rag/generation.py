@@ -19,7 +19,7 @@ from .retrieval import RetrievedBug
 from .target import Target
 from .test_context import DEFAULT_MAX_PROMPT_CHARS, format_test_context_prompt
 
-PROMPT_VERSION = 4
+PROMPT_VERSION = 5  # 5: optional changed-lines (PR/diff) section
 MAX_EXAMPLE_DIFF_CHARS = 3000
 MAX_TEST_CONTEXT_CHARS = DEFAULT_MAX_PROMPT_CHARS
 
@@ -72,8 +72,29 @@ def mutant_schema(with_test_context: bool = False) -> dict:
     return schema
 
 
+def _changed_lines_section(target: Target, changed_lines: list[int], context_lines: int) -> str:
+    """Verbatim listing of the changed lines, numbered relative to the function's first line."""
+    func_lines = target.code.splitlines()
+    shown = []
+    for ln in sorted(changed_lines):
+        rel = ln - target.start_line
+        if 0 <= rel < len(func_lines):
+            shown.append(f"{rel + 1:4} | {func_lines[rel]}")
+    near = f" or within {context_lines} line(s) of them" if context_lines else ""
+    return (
+        "# Lines changed by the pull request\n\n"
+        "This function was added or modified by a code change under review. The goal is to check "
+        "whether the change's tests detect faults in the NEW code, so every mutant MUST modify at least "
+        f"one of the lines below{near}. Mutants elsewhere in the function will be discarded. "
+        "Line numbers are relative to the first line of the target function and are NOT part of the code; "
+        "never copy them into `original_snippet`.\n\n"
+        "```\n" + "\n".join(shown) + "\n```\n"
+    )
+
+
 def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, max_changed_lines: int,
-                 test_context: dict | None = None) -> str:
+                 test_context: dict | None = None, changed_lines: list[int] | None = None,
+                 context_lines: int = 0) -> str:
     req7 = (
         "7. Test-gap focus: an EXISTING TEST COVERAGE summary is provided below. Prefer "
         "historical-bug-analogous faults targeting untested edge cases, unchecked invariants, "
@@ -124,6 +145,8 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
         f"# Target function\n\nFile: {target.repo_relpath} (subsystem: {target.subsystem})\n\n"
         f"```cpp\n{target.code}\n```\n"
     )
+    if changed_lines:
+        parts.append(_changed_lines_section(target, changed_lines, context_lines))
     return "\n".join(parts)
 
 
@@ -134,6 +157,7 @@ class Mutant:
     reject_reason: str = ""
     patch: str = ""
     file: str = ""
+    function: str = ""
     original_snippet: str = ""
     mutated_snippet: str = ""
     explanation: str = ""
@@ -220,15 +244,26 @@ def resolve_bug_id(cited: str, known: dict[str, str]) -> str:
     return hits[0] if len(hits) == 1 else cited
 
 
+def _touches(region_lines: range, allowed: set[int], context_lines: int) -> bool:
+    return any(abs(r - a) <= context_lines for r in region_lines for a in allowed)
+
+
 def postprocess(raw_mutants: list[dict], target: Target, examples: list[RetrievedBug],
-                max_changed_lines: int) -> list[Mutant]:
+                max_changed_lines: int, changed_lines: list[int] | None = None,
+                context_lines: int = 0) -> list[Mutant]:
+    """Turn Claude's snippet pairs into patches; reject invalid ones with a reason.
+
+    With `changed_lines` (file line numbers), a mutant whose replaced region is farther than
+    `context_lines` from every changed line is rejected as `outside_pr_diff`.
+    """
+    allowed = set(changed_lines or ())
     known = {ex.record.id: ex.record.commit_sha for ex in examples}
     seen_patches: set[str] = set()
     func = target.code
     out: list[Mutant] = []
     for i, rm in enumerate(raw_mutants):
         m = Mutant(
-            id="", status="candidate", file=target.repo_relpath,
+            id="", status="candidate", file=target.repo_relpath, function=target.function_name,
             original_snippet=rm.get("original_snippet", ""), mutated_snippet=rm.get("mutated_snippet", ""),
             explanation=rm.get("explanation", ""), bug_pattern=rm.get("bug_pattern", ""),
             expected_behavior_change=rm.get("expected_behavior_change", ""),
@@ -257,6 +292,10 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
                 m.status, m.reject_reason = "rejected", "logging_only"
             elif m.changed_lines > max_changed_lines:
                 m.status, m.reject_reason = "rejected", f"not_localized ({m.changed_lines} lines changed)"
+            elif allowed and not _touches(range(target.start_line + func.count("\n", 0, s),
+                                                target.start_line + func.count("\n", 0, max(s, e - 1)) + 1),
+                                          allowed, context_lines):
+                m.status, m.reject_reason = "rejected", "outside_pr_diff"
             elif m.patch in seen_patches:
                 m.status, m.reject_reason = "rejected", "duplicate"
             elif not m.historical_commits:
@@ -339,9 +378,12 @@ class GenerationResult:
 
 def generate(target: Target, examples: list[RetrievedBug], client: CLIClient,
              n_mutants: int = 5, max_changed_lines: int = 3,
-             test_context: dict | None = None) -> GenerationResult:
-    prompt = build_prompt(target, examples, n_mutants, max_changed_lines, test_context=test_context)
+             test_context: dict | None = None, changed_lines: list[int] | None = None,
+             context_lines: int = 0) -> GenerationResult:
+    prompt = build_prompt(target, examples, n_mutants, max_changed_lines, test_context=test_context,
+                          changed_lines=changed_lines, context_lines=context_lines)
     schema = mutant_schema(with_test_context=test_context is not None)
     resp = client.run_json(prompt, schema, system_prompt=SYSTEM_PROMPT)
     raw = resp.structured.get("mutants", []) if isinstance(resp.structured, dict) else []
-    return GenerationResult(prompt, postprocess(raw, target, examples, max_changed_lines), resp.to_dict())
+    mutants = postprocess(raw, target, examples, max_changed_lines, changed_lines, context_lines)
+    return GenerationResult(prompt, mutants, resp.to_dict())

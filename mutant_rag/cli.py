@@ -452,17 +452,146 @@ def cmd_generate(args) -> int:
     return 0
 
 
+# ---- pr (incremental, diff-based) -------------------------------------------
+
+def _safe_name(s: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in s)[:80]
+
+
+def cmd_pr(args) -> int:
+    from .embedding import make_embedder
+    from .generation import MUTANT_SCHEMA, PROMPT_VERSION, SYSTEM_PROMPT, build_prompt, generate
+    from .llm import LLMError, make_client
+    from .index import BugIndex
+    from .pr import changed_functions, resolve_range
+    from .retrieval import Query, RetrievalFilter, Retriever
+
+    rec = _start_run(args, "pr")
+    rng = resolve_range(args.repo, args.base, args.head)
+    changes = changed_functions(rng, args.path, args.include_tests)
+    funcs = changes.functions
+    print(f"diff {rng.merge_base[:12]}..{rng.head_commit[:12]} ({len(rng.commits)} commits): "
+          f"{len(funcs)} changed function(s)")
+    for path, why in changes.skipped_files.items():
+        print(f"  skip {path}: {why}")
+    for path, lines in changes.unmapped_lines.items():
+        print(f"  {path}: {len(lines)} changed line(s) outside any function (not mutated)")
+    if args.max_functions is not None and len(funcs) > args.max_functions:
+        # Most-changed functions first: they carry most of the new behavior.
+        funcs = sorted(funcs, key=lambda f: -len(f.changed_lines))[:args.max_functions]
+        _eprint(f"warning: limited to the {args.max_functions} most-changed functions (--max-functions)")
+    rec.save_json("pr.json", dict(rng.to_dict(), paths=args.path, include_tests=args.include_tests,
+                                  skipped_files=changes.skipped_files, unmapped_lines=changes.unmapped_lines))
+    if not funcs:
+        _finish_run(rec)
+        print("nothing to mutate")
+        return 0
+
+    idx = BugIndex.load(args.index_dir)
+    embedder = make_embedder(args.embedder or idx.embedder_name)
+    retriever = Retriever(idx, embedder)
+    # The change under test must never be its own inspiration.
+    flt = RetrievalFilter(subsystems=args.subsystem or (),
+                          exclude_commits=tuple(args.exclude_commit or ()) + tuple(rng.commits))
+    cfg = _llm_config(args)
+    client = make_client(cfg)
+    gen_meta = {"prompt_version": PROMPT_VERSION, "n_mutants_per_function": args.n_mutants,
+                "max_changed_lines": args.max_changed_lines, "context_lines": args.context_lines,
+                "llm_config": cfg.to_dict(),
+                "llm_cli_version": None if args.dry_run else client.version(),
+                "system_prompt": SYSTEM_PROMPT, "json_schema": MUTANT_SCHEMA, "seed": args.seed,
+                "index_dir": str(Path(args.index_dir).resolve()), "index_manifest": idx.manifest(),
+                "embedder": embedder.name, "top_k": args.top_k, "filter": flt.to_dict()}
+    rec.save_json("generation_meta.json", gen_meta)
+
+    targets, all_mutants, failures = [], [], 0
+    for i, cf in enumerate(funcs):
+        target = cf.target(rng.repo)
+        sub = f"functions/{i:03d}_{_safe_name(cf.path)}_{_safe_name(target.function_name)}"
+        (rec.dir / sub).mkdir(parents=True)
+        results = retriever.search(Query(target.code, target.function_name, target.subsystem), args.top_k, flt)
+        tdict = dict(target.to_dict(), base_commit=rng.head_commit, changed_lines=cf.changed_lines)
+        entry = {"index": i, "target": tdict, "retrieval": [r.to_dict() for r in results],
+                 "mutant_ids": [], "error": None, "run_subdir": sub}
+        targets.append(entry)
+        label = f"[{i + 1}/{len(funcs)}] {cf.path}:{target.function_name} ({len(cf.changed_lines)} changed line(s))"
+        rec.save_json(f"{sub}/target.json", tdict)
+        rec.save_json(f"{sub}/retrieval.json", entry["retrieval"])
+        if not results:
+            entry["error"] = "no historical bugs retrieved"
+            print(f"{label}: {entry['error']}")
+            continue
+        if args.dry_run:
+            rec.save_text(f"{sub}/prompt.txt", build_prompt(target, results, args.n_mutants, args.max_changed_lines,
+                                                            changed_lines=cf.changed_lines,
+                                                            context_lines=args.context_lines))
+            print(f"{label}: prompt saved")
+            continue
+        try:
+            gen = generate(target, results, client, args.n_mutants, args.max_changed_lines,
+                           changed_lines=cf.changed_lines, context_lines=args.context_lines)
+        except LLMError as e:
+            failures += 1
+            entry["error"] = f"{type(e).__name__}: {e}"
+            rec.save_json(f"{sub}/llm_error.json", {"error": str(e), "type": type(e).__name__,
+                                                       "returncode": e.returncode, "stdout": e.stdout[-20000:],
+                                                       "stderr": e.stderr[-20000:]})
+            print(f"{label}: generation failed ({e})")
+            continue
+        rec.save_text(f"{sub}/prompt.txt", gen.prompt)
+        rec.save_json(f"{sub}/llm_response.json", gen.response)
+        entry.update(prompt_sha256=prov.sha256_text(gen.prompt), models_used=gen.response["models_used"],
+                     duration_s=gen.response["duration_s"])
+        seen = {m["id"] for m in all_mutants}
+        for m in gen.mutants:
+            if m.id in seen:
+                m.id += f"-{i}"
+            entry["mutant_ids"].append(m.id)
+            all_mutants.append(m.to_dict())
+            if m.patch:
+                (rec.dir / "patches").mkdir(exist_ok=True)
+                rec.save_text(f"patches/{m.id}.patch", m.patch)
+        ok = sum(m.status == "candidate" for m in gen.mutants)
+        print(f"{label}: {ok} candidate(s), {len(gen.mutants) - ok} rejected")
+
+    doc = {
+        "schema_version": 1, "kind": "pr", "run_id": rec.run_id, "created_at": _now(),
+        "pr": rng.to_dict(),
+        "generation": {k: v for k, v in gen_meta.items() if k not in ("json_schema", "system_prompt")},
+        "targets": targets,
+        "mutants": all_mutants,
+    }
+    if args.dry_run:
+        _finish_run(rec, dry_run=True)
+        print(f"dry run: prompts saved under {rec.dir / 'functions'}")
+        return 0
+    rec.save_json("mutants.json", doc)
+    if args.out:
+        Path(args.out).write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    _finish_run(rec, failed_functions=failures)
+    ok = [m for m in all_mutants if m["status"] == "candidate"]
+    reasons = Counter(m["reject_reason"].split(" (")[0] for m in all_mutants if m["status"] != "candidate")
+    print(f"\n{len(ok)} candidate mutants across {len(funcs)} function(s); rejected: {dict(reasons) or 0} -> "
+          f"{args.out or rec.path('mutants.json')}")
+    print(f"validate at the PR head: python -m mutant_rag validate --input {args.out or rec.path('mutants.json')} "
+          f"--build-cmd ... --test-cmd ...")
+    return 1 if failures and failures == len(funcs) else 0
+
+
 # ---- validate ---------------------------------------------------------------
 
 def cmd_validate(args) -> int:
     from .validation import ValidationConfig, Validator
 
     doc = json.loads(Path(args.input).read_text())
-    repo = args.repo or (doc.get("target") or {}).get("repo")
+    if doc.get("kind") == "pr":  # mutants were computed against the PR head
+        repo, base = doc["pr"].get("repo"), doc["pr"].get("head_commit")
+    else:
+        repo, base = (doc.get("target") or {}).get("repo"), (doc.get("target") or {}).get("base_commit")
+    repo, base = args.repo or repo, args.base or base
     if not repo:
-        _eprint("no --repo given and the mutants file has no target.repo")
+        _eprint("no --repo given and the mutants file names no repository")
         return 2
-    base = args.base or (doc.get("target") or {}).get("base_commit")
     cfg = ValidationConfig(build_cmd=args.build_cmd, test_cmds=args.test_cmd or [],
                            build_timeout_s=args.build_timeout, test_timeout_s=args.test_timeout, base=base,
                            worktree_mode=args.worktree_mode, worktree_root=args.worktree_root,
@@ -611,6 +740,29 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--out", help="also write mutants JSON here")
     g.add_argument("--dry-run", action="store_true", help="build and save the prompt without calling the LLM")
     g.set_defaults(func=cmd_generate)
+
+    pr = sub.add_parser("pr", parents=[common],
+                        help="incremental mutation testing: generate mutants for the functions a diff/PR changes")
+    pr.add_argument("--repo", required=True, help="git repository (the PR need not be checked out)")
+    pr.add_argument("--base", required=True, help="base ref, e.g. origin/master; the diff starts at merge-base(base, head)")
+    pr.add_argument("--head", default="HEAD", help="PR head ref (default HEAD), e.g. refs/pull/123/head")
+    pr.add_argument("--path", action="append", help="only files matching this glob (repeatable), e.g. 'src/wallet/*'")
+    pr.add_argument("--include-tests", action="store_true", help="also mutate test/bench/fuzz sources")
+    pr.add_argument("--context-lines", type=int, default=0,
+                    help="accept mutants within N lines of a changed line (default 0: on changed lines only)")
+    pr.add_argument("--max-functions", type=int, help="cap the number of functions (most-changed first)")
+    pr.add_argument("--top-k", type=int, default=5)
+    pr.add_argument("--subsystem", action="append", help="only retrieve bugs from these subsystems")
+    pr.add_argument("--exclude-commit", action="append",
+                    help="exclude bugs from this commit (prefix); the PR's own commits are always excluded")
+    pr.add_argument("--index-dir", default=DEFAULT_INDEX)
+    pr.add_argument("--embedder", help="override the embedder recorded in the index manifest")
+    pr.add_argument("--n-mutants", type=int, default=3, help="mutants requested per changed function")
+    pr.add_argument("--max-changed-lines", type=int, default=3)
+    llm_args(pr)
+    pr.add_argument("--out", help="also write mutants JSON here")
+    pr.add_argument("--dry-run", action="store_true", help="save one prompt per function without calling the LLM")
+    pr.set_defaults(func=cmd_pr)
 
     v = sub.add_parser("validate", parents=[common], help="apply, build and test mutants in temporary worktrees")
     v.add_argument("--input", required=True)
