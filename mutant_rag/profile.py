@@ -69,6 +69,11 @@ class ProjectProfile:
     # ---- subsystems: ordered (prefix, name) rules, first match wins
     subsystem_rules: tuple[tuple[str, str], ...] = ()
     default_subsystem: str = "other"
+    # Fallback when no rule matches: strip the first matching root (longest first) and use the
+    # next directory, e.g. include/bitcoin/system/impl/hash/sha/x.ipp -> "hash". Aliases merge
+    # directories renamed over the project's history (("message", "messages"), ...).
+    subsystem_dir_roots: tuple[str, ...] = ()
+    subsystem_aliases: tuple[tuple[str, str], ...] = ()
 
     # ---- C/C++ function extractor
     extractor: ExtractorConfig = field(default_factory=ExtractorConfig)
@@ -133,6 +138,10 @@ class ProjectProfile:
         for prefix, name in self.subsystem_rules:
             if p.startswith(prefix):
                 return name
+        root = next((r for r in sorted(self.subsystem_dir_roots, key=len, reverse=True) if p.startswith(r)), None)
+        if root is not None and "/" in p[len(root):]:  # a file directly under the root has no subsystem
+            first = p[len(root):].split("/", 1)[0]
+            return dict(self.subsystem_aliases).get(first, first)
         return self.default_subsystem
 
     # ---- tests
@@ -179,6 +188,8 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
     take("sources", "non_production_patterns", "non_production_patterns", _tuple)
     take("subsystems", "rules", "subsystem_rules", _tuple)
     take("subsystems", "default", "default_subsystem")
+    take("subsystems", "dir_roots", "subsystem_dir_roots", _tuple)
+    take("subsystems", "aliases", "subsystem_aliases", lambda a: tuple(sorted((a or {}).items())))
     ex = sections["extractor"]
     kw["extractor"] = ExtractorConfig(
         annotation_macros=frozenset(ex.pop("annotation_macros", ())),

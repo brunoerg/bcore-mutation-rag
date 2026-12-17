@@ -38,7 +38,8 @@ _IDENT = re.compile(r"[A-Za-z_~][A-Za-z0-9_]*$")
 @dataclass(frozen=True)
 class ExtractorConfig:
     """Project-specific macros the extractor must recognize (see the project profile)."""
-    # Attribute-like macros taking arguments, e.g. `GUARDED_BY(cs)`: never a function name.
+    # Macros taking arguments that never name a function: attributes such as `GUARDED_BY(cs)`, or
+    # brace-bodied definition macros that generate data, such as `DEFINE_ERROR_T_MESSAGE_MAP(x) {...}`.
     annotation_macros: frozenset[str] = field(default_factory=frozenset)
     # Brace-bodied macros with no parameter list, mapped to the function they define:
     # (("MAIN_FUNCTION", "main"),).
@@ -246,7 +247,8 @@ def _function_name(header: str, cfg: ExtractorConfig) -> str | None:
                 name = re.sub(r"\s+", " ", (prefix.group(1) if prefix else "") + op.group(1)).strip()
                 # User-defined literal: `operator""_MiB` (the "" was blanked with the strings).
                 return re.sub(r"\boperator (_\w+)$", r'operator""\1', name)
-            ident = re.search(r"((?:[A-Za-z_]\w*(?:<[^<>()]*>)?::)*~?[A-Za-z_]\w*)$", before)
+            # Explicit specializations carry template arguments on the name: `size_of<int>()`.
+            ident = re.search(r"((?:[A-Za-z_]\w*(?:<[^<>()]*>)?::)*~?[A-Za-z_]\w*)(?:<[^<>()]*>)?$", before)
             if not ident:
                 return None
             name = ident.group(1)
