@@ -13,15 +13,50 @@ from pathlib import Path
 from . import provenance as prov
 from .llm import BACKENDS
 from .profile import DEFAULT_PROJECT, ProjectProfile, available_profiles, load_profile
-from .records import CONFIRMED, LABELS, is_indexable, load_records, merge_records, write_jsonl
+from .records import CONFIRMED, LABELS, LEGACY_PROJECT, is_indexable, load_records, merge_records, write_jsonl
 
-DEFAULT_DATASET = "data/bugs.jsonl"
-DEFAULT_INDEX = "data/index"
+DATA_DIR = "data"  # per project: data/<project>/bugs.jsonl and data/<project>/index
+LEGACY_DATASET = "data/bugs.jsonl"  # layout before project profiles (Bitcoin Core only)
+LEGACY_INDEX = "data/index"
+DATASET_HELP = "JSONL dataset (default data/<project>/bugs.jsonl)"
+INDEX_HELP = "index directory (default data/<project>/index)"
 DEFAULT_RUNS = "runs"
 
 
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _default_path(project: str, name: str, legacy: str) -> str:
+    """data/<project>/<name>; Bitcoin Core falls back to the pre-profile layout if only that exists."""
+    new = Path(DATA_DIR) / project / name
+    if project == LEGACY_PROJECT and not new.exists() and Path(legacy).exists():
+        _eprint(f"note: using legacy {legacy} (move it to {new} to use the per-project layout)")
+        return legacy
+    return str(new)
+
+
+def default_dataset(project: str) -> str:
+    return _default_path(project, "bugs.jsonl", LEGACY_DATASET)
+
+
+def default_index(project: str) -> str:
+    return _default_path(project, "index", LEGACY_INDEX)
+
+
+def _fill_default_paths(args: argparse.Namespace) -> None:
+    """Dataset/index arguments left unset default to the selected project's data directory."""
+    needs = ((args.command == "mine" and args.out is None) or getattr(args, "dataset", "") is None
+             or getattr(args, "index_dir", "") is None)
+    if not needs:
+        return
+    project = _profile(args).name
+    if args.command == "mine" and args.out is None:
+        args.out = default_dataset(project)
+    if getattr(args, "dataset", "") is None:
+        args.dataset = [default_dataset(project)] if args.command == "index" else default_dataset(project)
+    if getattr(args, "index_dir", "") is None:
+        args.index_dir = default_index(project)
 
 
 def _profile(args: argparse.Namespace) -> ProjectProfile:
@@ -665,7 +700,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     m = sub.add_parser("mine", parents=[common], help="mine candidate bug fixes from git history")
     m.add_argument("--repo", required=True)
-    m.add_argument("--out", default=DEFAULT_DATASET)
+    m.add_argument("--out", help=DATASET_HELP + "; existing records are kept")
     m.add_argument("--rev", default="HEAD")
     m.add_argument("--since")
     m.add_argument("--until")
@@ -677,7 +712,8 @@ def build_parser() -> argparse.ArgumentParser:
     m.set_defaults(func=cmd_mine)
 
     lb = sub.add_parser("label", help="review and label mined candidates")
-    lb.add_argument("--dataset", default=DEFAULT_DATASET)
+    lb.add_argument("--project", metavar="NAME|PATH", help="project profile; picks the default --dataset")
+    lb.add_argument("--dataset", help=DATASET_HELP)
     lb.add_argument("--id", help="label one record non-interactively (id or unique prefix)")
     lb.add_argument("--set", choices=LABELS)
     lb.add_argument("--notes")
@@ -708,7 +744,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="path to the backend executable (default: claude, codex or opencode on PATH)")
 
     tr = sub.add_parser("triage", parents=[common], help="pre-classify unreviewed candidates with an LLM (claude/codex/opencode)")
-    tr.add_argument("--dataset", default=DEFAULT_DATASET)
+    tr.add_argument("--dataset", help=DATASET_HELP)
     tr.add_argument("--batch-size", type=int, default=5, help="candidates per LLM call")
     tr.add_argument("--limit", type=int, help="triage at most N records (highest heuristic score first)")
     tr.add_argument("--min-score", type=float)
@@ -719,8 +755,8 @@ def build_parser() -> argparse.ArgumentParser:
     tr.set_defaults(func=cmd_triage)
 
     ix = sub.add_parser("index", parents=[common], help="embed records and build/update the FAISS index")
-    ix.add_argument("--dataset", action="append", default=None, help=f"JSONL dataset(s) (default {DEFAULT_DATASET})")
-    ix.add_argument("--index-dir", default=DEFAULT_INDEX)
+    ix.add_argument("--dataset", action="append", default=None, help=DATASET_HELP + "; repeatable")
+    ix.add_argument("--index-dir", help=INDEX_HELP)
     ix.add_argument("--embedder", default=None, help="sentence-transformers model name, or hashing-<dim>")
     ix.add_argument("--labels", nargs="+", choices=LABELS, help=f"labels to index (default {CONFIRMED})")
     ix.add_argument("--include-unreviewed", action="store_true", help="also index unreviewed/uncertain records")
@@ -739,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--top-k", type=int, default=5)
         sp.add_argument("--subsystem", action="append", help="only retrieve bugs from these subsystems")
         sp.add_argument("--exclude-commit", action="append", help="exclude bugs from this commit (prefix)")
-        sp.add_argument("--index-dir", default=DEFAULT_INDEX)
+        sp.add_argument("--index-dir", help=INDEX_HELP)
         sp.add_argument("--embedder", help="override the embedder recorded in the index manifest")
 
     dt = sub.add_parser("discover-tests", parents=[common],
@@ -790,7 +826,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--subsystem", action="append", help="only retrieve bugs from these subsystems")
     pr.add_argument("--exclude-commit", action="append",
                     help="exclude bugs from this commit (prefix); the PR's own commits are always excluded")
-    pr.add_argument("--index-dir", default=DEFAULT_INDEX)
+    pr.add_argument("--index-dir", help=INDEX_HELP)
     pr.add_argument("--embedder", help="override the embedder recorded in the index manifest")
     pr.add_argument("--n-mutants", type=int, default=3, help="mutants requested per changed function")
     pr.add_argument("--max-changed-lines", type=int, default=3)
@@ -823,13 +859,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if getattr(args, "dataset", None) is None and args.command == "index":
-        args.dataset = [DEFAULT_DATASET]
     if args.command == "index" and args.embedder is None:
         from .embedding import DEFAULT_MODEL
 
         args.embedder = DEFAULT_MODEL
     try:
+        _fill_default_paths(args)
         return args.func(args)
     except ModuleNotFoundError as e:
         _eprint(f"error: missing dependency {e.name!r} for {sys.executable}.\n"

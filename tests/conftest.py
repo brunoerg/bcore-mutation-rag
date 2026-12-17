@@ -102,3 +102,47 @@ def fake_claude(tmp_path, monkeypatch):
             return json.loads(log.read_text())
 
     return Fake
+
+
+# ---- a small mining history (tests/test_mining_labeling.py, tests/test_projects.py) ----
+
+BUGGY = """#include <cstddef>
+
+// Trim the pool.
+void CTxMemPool::LimitSize(size_t limit)
+{
+    while (!mapTx.empty() && DynamicMemoryUsage() >= limit) {
+        RemoveWorst();
+    }
+}
+
+int CTxMemPool::Size() const
+{
+    return mapTx.size();
+}
+"""
+
+
+def commit(repo, files, msg):
+    for p, c in files.items():
+        (repo / p).parent.mkdir(parents=True, exist_ok=True)
+        (repo / p).write_text(c)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", msg)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+@pytest.fixture
+def history(make_repo):
+    repo = make_repo({"src/txmempool.cpp": BUGGY, "README.md": "x\n"})
+    fixed = BUGGY.replace(">= limit", "> limit")
+    fix_sha = commit(repo, {"src/txmempool.cpp": fixed, "src/test/mempool_tests.cpp": "// test\n"},
+                     "mempool: fix off-by-one in LimitSize\n\nEvicted one tx too many when usage == limit.")
+    commit(repo, {"src/txmempool.cpp": fixed.replace("Trim the pool.", "Trim the mempool.")},
+           "doc: fix typo in comment")
+    commit(repo, {"src/test/mempool_tests.cpp": "// test 2\n"}, "test: fix crash in mempool test")
+    commit(repo, {"src/txmempool.cpp": fixed.replace("mapTx.size()", "mapTx.size() + 0")},
+           "refactor: tidy Size")
+    big = fixed + "".join(f"int F{i}() {{ return {i}; }}\n" for i in range(80))
+    commit(repo, {"src/txmempool.cpp": big}, "mempool: fix many bugs at once")
+    return repo, fix_sha

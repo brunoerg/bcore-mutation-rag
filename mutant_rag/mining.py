@@ -227,10 +227,10 @@ def mine(repo: str | Path, cfg: MiningConfig, stats: MiningStats | None = None,
         for path, name, buggy, fixed in pairs:
             stats.records += 1
             yield BugRecord(
-                id=make_record_id(c.sha, path, name), commit_sha=c.sha, parent_sha=c.parents[0],
+                id=make_record_id(profile.name, c.sha, path, name), commit_sha=c.sha, parent_sha=c.parents[0],
                 file_path=path, function_name=name, commit_message=c.message,
                 buggy_code=buggy, fixed_code=fixed, diff=function_diff(buggy, fixed, path),
-                subsystem=profile.subsystem_for_path(path), author_date=c.date,
+                project=profile.name, subsystem=profile.subsystem_for_path(path), author_date=c.date,
                 candidate_score=score, candidate_reasons=reasons, source="mined",
             )
         n_candidates += 1

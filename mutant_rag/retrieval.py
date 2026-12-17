@@ -41,6 +41,7 @@ class RetrievedBug:
         d = {
             "rank": self.rank,
             "record_id": self.record.id,
+            "project": self.record.project,
             "commit_sha": self.record.commit_sha,
             "file_path": self.record.file_path,
             "function_name": self.record.function_name,

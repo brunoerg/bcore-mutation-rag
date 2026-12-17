@@ -118,9 +118,14 @@ class BatchOutcome:
 
 def apply_results(batch: list[BugRecord], results: list[dict], model: str, run_id: str) -> tuple[list[str], list[str]]:
     by_id = {r.id: r for r in batch}
+    # Also accept project-less ids (`sha:path:function`) when unambiguous within the batch.
+    by_local: dict[str, BugRecord | None] = {}
+    for r in batch:
+        by_local[r.local_id] = None if r.local_id in by_local else r
     applied = []
     for res in results:
-        r = by_id.get(res.get("id", ""))
+        rid = str(res.get("id", "")).strip()
+        r = by_id.get(rid) or by_local.get(rid)
         if r is None or res.get("verdict") not in TRIAGE_VERDICTS or r.id in applied:
             continue  # unknown/duplicate ids or invalid verdicts are ignored
         r.triage_verdict = res["verdict"]

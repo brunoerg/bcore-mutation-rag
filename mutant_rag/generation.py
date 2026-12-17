@@ -16,11 +16,12 @@ from dataclasses import asdict, dataclass, field
 
 from .llm import CLIClient
 from .profile import ProjectProfile, default_profile
+from .records import local_id
 from .retrieval import RetrievedBug
 from .target import Target
 from .test_context import DEFAULT_MAX_PROMPT_CHARS, format_test_context_prompt
 
-PROMPT_VERSION = 5  # 5: optional changed-lines (PR/diff) section
+PROMPT_VERSION = 6  # 5: optional changed-lines (PR/diff) section; 6: project-namespaced bug ids
 MAX_EXAMPLE_DIFF_CHARS = 3000
 MAX_TEST_CONTEXT_CHARS = DEFAULT_MAX_PROMPT_CHARS
 
@@ -51,7 +52,7 @@ MUTANT_SCHEMA = {
                     "mutated_snippet": {"type": "string", "description": "Replacement text for original_snippet."},
                     "explanation": {"type": "string"},
                     "historical_bug_ids": {"type": "array", "items": {"type": "string"},
-                                           "description": "Full IDs (commit:path:function, copied exactly) of the historical bugs that inspired this mutant."},
+                                           "description": "Full IDs (project:commit:path:function, copied exactly) of the historical bugs that inspired this mutant."},
                     "bug_pattern": {"type": "string", "description": "Short name of the fault pattern, e.g. off-by-one, missing lock, wrong comparison."},
                     "expected_behavior_change": {"type": "string", "description": "Concrete observable behavior that differs from the original."},
                 },
@@ -126,7 +127,7 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
         "4. `original_snippet` must be copied VERBATIM from the target function (including indentation) "
         "and must occur exactly once in it. Prefer whole lines.\n"
         "5. Cite the historical bug IDs that inspired each mutant, copying each full ID exactly as written "
-        "after `Historical bug ID:` (commit:path:function, not just the commit hash); explain the analogy in "
+        "after `Historical bug ID:` (project:commit:path:function, not just the commit hash); explain the analogy in "
         "`explanation`.\n"
         "6. Prefer realistic faults (boundary conditions, missing checks, wrong operator, wrong variable, "
         "missing lock, incorrect state update, integer overflow) over arbitrary changes. Do not output "
@@ -234,17 +235,19 @@ def _changed_lines(old: str, new: str) -> int:
 def resolve_bug_id(cited: str, known: dict[str, str]) -> str:
     """Map a cited ID to a retrieved record ID.
 
-    Weaker models often shorten `sha:path:function` to the commit prefix (or
-    drop the path). Accept a citation that is a prefix of exactly one known
-    ID, or equals the function suffix of exactly one; otherwise keep it as-is
-    so it is reported in `unknown_bug_ids`.
+    Weaker models often shorten `project:sha:path:function` to the commit
+    prefix, or drop the project or the path. Accept a citation that is a
+    prefix of exactly one known ID (with or without its project), or equals
+    the function suffix of exactly one; otherwise keep it as-is so it is
+    reported in `unknown_bug_ids`.
     """
     cited = cited.strip().strip("`")
     if cited in known:
         return cited
     if not cited:
         return cited
-    hits = [k for k in known if (len(cited) >= 7 and k.startswith(cited)) or k.endswith(":" + cited)]
+    hits = [k for k in known
+            if (len(cited) >= 7 and (k.startswith(cited) or local_id(k).startswith(cited))) or k.endswith(":" + cited)]
     return hits[0] if len(hits) == 1 else cited
 
 
