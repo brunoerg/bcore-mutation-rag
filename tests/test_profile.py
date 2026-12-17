@@ -292,3 +292,41 @@ def test_mining_limits_default_to_the_profile(history, monkeypatch):
     assert main(["mine", "--repo", str(repo), "--out", str(repo / "b.jsonl"), "--runs-dir", str(repo / "runs"),
                  "--max-files", "2"]) == 0
     assert seen["max_files"] == 2 and seen["max_functions"] == 3 and seen["paths"] == ["src/"]
+
+
+def test_libbitcoin_system_profile():
+    p = load_profile("libbitcoin-system")
+    assert p.is_production("include/bitcoin/system/impl/hash/sha/algorithm.ipp")
+    assert p.is_production("src/chain/script.cpp") and p.is_production("include/bitcoin/bitcoin/utility/x.hpp")
+    for x in ("test/chain/script.cpp", "src/wallet/addresses/qrencode/qrencode.c",
+              "include/bitcoin/system/words/catalogs/electrum.hpp", "examples/main.cpp", "src/x.c"):
+        assert not p.is_production(x), x
+    assert p.is_vendored("src/wallet/addresses/qrencode/split.h")
+    assert {x: p.subsystem_for_path(x) for x in (
+        "include/bitcoin/system/impl/hash/sha/algorithm.ipp", "include/bitcoin/system/chain/script.hpp",
+        "include/bitcoin/bitcoin/message/ping.hpp", "src/util/logger.cpp", "src/net/channel.cpp",
+        "src/chain/script.cpp", "src/arena.cpp", "include/bitcoin/system.hpp")} == {
+        "include/bitcoin/system/impl/hash/sha/algorithm.ipp": "hash", "include/bitcoin/system/chain/script.hpp": "chain",
+        "include/bitcoin/bitcoin/message/ping.hpp": "messages", "src/util/logger.cpp": "utility",
+        "src/net/channel.cpp": "network", "src/chain/script.cpp": "chain", "src/arena.cpp": "core",
+        "include/bitcoin/system.hpp": "core"}
+    assert p.is_test_path("test/hash/sha/sha256.cpp") and p.test_kind("test/chain/script.cpp") == "unit"
+
+    def score(m):
+        return mining.score_message(m, p)[0]
+    assert score("Fix inverted strict_from_chunk return.") >= 2
+    assert score("Fix off-by-one error in coinbase maturity calculation.") >= 2
+    for noise in ("Fix comment.", "Comments.", "Style.", "Fix include.", "Fix mismatched sign warning.",
+                  "Fix VS project files (regenerate).", "Fix up test from error code enumeration changes."):
+        assert score(noise) < 2, noise
+    assert "BC_ASSERT" in p.do_not_mutate and p.do_not_mutate.startswith("   Do NOT")
+    assert p.test_cmds == ("build/libbitcoin-system-test",)
+
+
+def test_subsystem_dir_roots_and_aliases():
+    p = profile_from_dict({"name": "x", "subsystems": {
+        "rules": [["src/special/", "sp"]], "dir_roots": ["src/", "src/lib/"], "aliases": {"net": "network"}}})
+    assert p.subsystem_for_path("src/special/a.cpp") == "sp"      # rules first
+    assert p.subsystem_for_path("src/lib/net/a.cpp") == "network"  # longest root, then alias
+    assert p.subsystem_for_path("src/net/a.cpp") == "network"
+    assert p.subsystem_for_path("src/a.cpp") == "other"           # file directly under a root

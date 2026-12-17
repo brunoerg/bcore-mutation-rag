@@ -1,0 +1,81 @@
+# Project profile for libbitcoin-system (https://github.com/libbitcoin/libbitcoin-system).
+# See mutant_rag/profile.py for what each field does, and bitcoin-core.toml for a fuller example.
+#
+# Layout notes: much of the library is header-only templates. Their definitions live in
+# include/bitcoin/system/impl/**/*.ipp and are written with per-header macros, e.g.
+#   TEMPLATE
+#   INLINE constexpr void CLASS::
+#   konstant(buffer_t& buffer) NOEXCEPT
+# where `#define CLASS accumulator<...>`. Such functions are named `konstant`, without the macro;
+# the file path in the record id tells them apart. Tests are Boost.Test suites in a top-level test/ tree that
+# mirrors src/. The include root was include/bitcoin/bitcoin/ before version 4.
+
+name = "libbitcoin-system"
+display_name = "libbitcoin-system"
+language = "C++"
+code_fence = "cpp"
+
+[sources]
+extensions = [".cpp", ".hpp", ".ipp"]
+roots = ["src/", "include/"]
+# libqrencode, compiled into the wallet code.
+vendored = ["src/wallet/addresses/qrencode/", "include/bitcoin/system/wallet/addresses/qrencode/"]
+# Word lists are data; the utf8_everywhere stdio wrappers only redirect console I/O.
+non_production = ["include/bitcoin/system/words/catalogs/", "src/words/catalogs/"]
+non_production_patterns = []
+
+[subsystems]
+default = "core"
+rules = []
+# The subsystem is the first directory below the include or source root.
+dir_roots = [
+    "include/bitcoin/system/impl/", "include/bitcoin/system/",
+    "include/bitcoin/bitcoin/impl/", "include/bitcoin/bitcoin/",
+    "include/bitcoin/impl/", "include/bitcoin/", "include/", "src/",
+]
+# Directories renamed over the history.
+aliases = { message = "messages", util = "utility", net = "network", iostream = "stream", serialize = "serial", serialization = "serial" }
+
+[extractor]
+# Brace-bodied macros that define data (error message tables), not functions.
+annotation_macros = ["DEFINE_ERROR_T_MESSAGE_MAP"]
+body_macros = {}
+
+[mining]
+# libbitcoin subjects are terse ("Fix comment.", "Fix inverted strict_from_chunk return.").
+extra_rules = [
+    { pattern = '^\s*(comments?|style|whitespace|regenerate[sd]?|cosmetic|formatting|clean ?up|doc)\b', weight = -3.0, reason = "cosmetic subject" },
+    { pattern = '^\s*fix(e[sd])?( up)? (\w+ )?(comments?|typos?|includes?|headers?|warnings?|tests?|pragma|linkage|parameter name|merge|vs|msvc|makefile(\.am)?|project files?|namespace)\b', weight = -3.0, reason = "non-behavioral fix" },
+    { pattern = '\bwarnings?\b|\bcppcheck\b|\bmsvc\b|\bvs20\d\d\b|\bproject files\b|\bmakefile', weight = -1.5, reason = "build/warnings" },
+    { pattern = '\binvert(ed|s)?\b|\bsign inversion\b', weight = 1.5, reason = "inverted condition" },
+]
+max_files = 3
+max_changed_lines = 60
+max_functions_per_commit = 3
+
+[generation]
+do_not_mutate = """
+   Do NOT mutate BC_ASSERT(...), BC_ASSERT_MSG(...) or BC_DEBUG_ONLY(...): they only assert in debug \
+builds, so removing or weakening them can never make a test fail. Leave BC_PUSH_WARNING/BC_POP_WARNING \
+pragmas and `if constexpr (is_debug_build)`-style build switches alone. Prefer mutating code that \
+runs in every build: `constexpr` code is also exercised by `static_assert` tests at compile time, \
+so a mutant there may fail to compile instead of failing a test; both count as detected.
+"""
+logging_call_pattern = '(?<![\w.>:])(?:std::)?(?:printf|fprintf|puts)\s*\('
+
+[tests]
+path_pattern = '^test/'
+extensions = [".cpp", ".hpp", ".ipp"]
+kinds = [["unit", '^test/']]
+locations = [
+    "Boost.Test suites in `test/`, which mirrors `src/` (e.g. `test/chain/script.cpp` for `src/chain/script.cpp`, `test/hash/sha/` for the sha templates)",
+    "`static_assert` checks of `constexpr` functions, which live next to the runtime tests",
+]
+assertion_examples = "`BOOST_REQUIRE*`, `BOOST_CHECK*`, `static_assert`, etc."
+cmd_examples = "build/libbitcoin-system-test --run_test=<suite>, e.g. --run_test=script_tests"
+
+[validation]
+# Dependencies (Boost >= 1.86, libsecp256k1 0.7.x) are found through CMake; point the
+# CMAKE_PREFIX_PATH environment variable at them if they are not in a default location.
+build_cmd = "cmake -S builds/cmake -B build -Dwith-examples=OFF && cmake --build build -j8 --target libbitcoin-system-test"
+test_cmds = ["build/libbitcoin-system-test"]

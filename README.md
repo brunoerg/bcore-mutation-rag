@@ -196,6 +196,7 @@ Built-in profiles:
 |---|---|---|
 | [`bitcoin-core`](mutant_rag/profiles/bitcoin-core.toml) (default) | bitcoin/bitcoin | reproduces the tool's earlier hardcoded behavior exactly (`tests/test_profile.py` checks this against a snapshot) |
 | [`secp256k1`](mutant_rag/profiles/secp256k1.toml) | bitcoin-core/secp256k1 | C; production code is mostly `*_impl.h` headers; `VERIFY_CHECK` and timing-only changes are not mutated; validation enables the recovery module, which is off by default |
+| [`libbitcoin-system`](mutant_rag/profiles/libbitcoin-system.toml) | libbitcoin/libbitcoin-system | C++20; templates live in `include/bitcoin/system/impl/**/*.ipp` (`TEMPLATE`/`CLASS` macros); subsystems come from the directory, merging names the layout used over the years; `BC_ASSERT` is not mutated; vendored libqrencode is excluded |
 
 Select a profile with `--project NAME|path.toml` on any command that takes `--runs-dir`, plus
 `label`:
@@ -380,6 +381,13 @@ compiles and runs a test in temporary worktrees and expects one `killed` and one
 
   On libsecp256k1 (Dec 2026 master, default CMake build), all 930 function definitions match
   exactly (524 in production code, 406 in tests), with none spurious.
+  On libbitcoin-system (May 2026 master), 3,363 of 3,373 production definitions (99.7%) match, and
+  all 4,465 test definitions do. That count includes 88 member templates of class templates where
+  the heuristic also keeps the class template's `TEMPLATE` header line, which clang leaves out but
+  the definition needs (`exact_template_header`). Of the 10 that differ, 8 are the same shape with
+  an explicit `template <...>` line, which the check now also counts as `exact_template_header`,
+  and 2 are constructors whose header is split across `#ifdef` branches. None are missed or
+  spurious.
 
   The build dir needs a `compile_commands.json` (`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`). A full run
   takes a few minutes. Add each new failure the script finds to `tests/test_cpp.py` as a regression
