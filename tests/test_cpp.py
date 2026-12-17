@@ -173,3 +173,56 @@ def test_header_excludes_leading_comments_and_access_specifiers():
 def test_all_caps_function_is_not_named_like_a_test_macro():
     src = "inline uint32_t R11(uint32_t a, uint32_t b) { return a + b; }\nFUZZ_TARGET(addrman)\n{\n}\n"
     assert names(src) == ["R11", "FUZZ_TARGET(addrman)"]
+
+
+def test_nested_brace_in_aggregate_initializer_is_not_a_function():
+    # libsecp256k1 test vectors: a row with a macro call followed by a nested brace group.
+    src = ("static const struct t v[] = {\n"
+           "    {0xcc, FE_CONST(1, 2), FE_CONST(3, 4), {{1, 2}, {3, 4}}},\n"
+           "    {0x33, FE_CONST(5, 6), FE_CONST(7, 8), {{5, 6}, {7, 8}}},\n"
+           "};\n"
+           "static int f(void) { return 0; }\n")
+    assert [f.name for f in find_functions(src)] == ["f"]
+
+
+C_SRC = """\
+#ifndef SECP256K1_FIELD_IMPL_H
+#define SECP256K1_FIELD_IMPL_H
+
+/* Normalize. */
+SECP256K1_INLINE static int secp256k1_fe_equal(const secp256k1_fe *a, const secp256k1_fe *b) {
+    secp256k1_fe na;
+    VERIFY_CHECK(a->magnitude <= 1);
+    secp256k1_fe_negate(&na, a, 1);
+    return secp256k1_fe_normalizes_to_zero(&na);
+}
+
+#ifdef VERIFY
+static void secp256k1_fe_verify(const secp256k1_fe *a) {
+    secp256k1_fe_impl_verify(a);
+}
+#else
+static void secp256k1_fe_verify(const secp256k1_fe *a) { (void)a; }
+#endif
+
+int secp256k1_ec_seckey_verify(const secp256k1_context* ctx, const unsigned char *seckey)
+    SECP256K1_ARG_NONNULL(1) {
+    ARG_CHECK(seckey != NULL);
+    return 1;
+}
+
+static const secp256k1_ge secp256k1_ge_const_g = SECP256K1_G;
+#endif
+"""
+
+
+def test_secp256k1_style_c():
+    from mutant_rag.profile import load_profile
+
+    funcs = find_functions(C_SRC, load_profile("secp256k1").extractor)
+    assert [(f.name, f.start_line, f.end_line) for f in funcs] == [
+        ("secp256k1_fe_equal", 5, 10),
+        ("secp256k1_fe_verify", 13, 15),
+        ("secp256k1_fe_verify", 17, 17),
+        ("secp256k1_ec_seckey_verify", 20, 24),
+    ]

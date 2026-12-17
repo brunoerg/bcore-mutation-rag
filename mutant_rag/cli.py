@@ -105,7 +105,10 @@ def cmd_mine(args) -> int:
     profile = _profile(args)
     cfg = MiningConfig(rev=args.rev, since=args.since, until=args.until, max_commits=args.max_commits,
                        max_candidates=args.max_candidates, min_score=args.min_score,
-                       max_files=args.max_files, max_changed_lines=args.max_changed_lines,
+                       max_files=args.max_files if args.max_files is not None else profile.mining_max_files,
+                       max_changed_lines=(args.max_changed_lines if args.max_changed_lines is not None
+                                          else profile.mining_max_changed_lines),
+                       max_functions_per_commit=profile.mining_max_functions_per_commit,
                        paths=list(profile.source_roots))
     rec = _start_run(args, "mine", profile)
     stats = MiningStats()
@@ -707,8 +710,9 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--max-commits", type=int)
     m.add_argument("--max-candidates", type=int)
     m.add_argument("--min-score", type=float, default=2.0)
-    m.add_argument("--max-files", type=int, default=3)
-    m.add_argument("--max-changed-lines", type=int, default=60)
+    m.add_argument("--max-files", type=int, help="production files a fix may touch (default: profile, 3)")
+    m.add_argument("--max-changed-lines", type=int,
+                   help="production lines a fix may add+delete (default: profile, 60)")
     m.set_defaults(func=cmd_mine)
 
     lb = sub.add_parser("label", help="review and label mined candidates")

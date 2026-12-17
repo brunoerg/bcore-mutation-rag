@@ -212,8 +212,8 @@ def _function_name(header: str, cfg: ExtractorConfig) -> str | None:
     pre_paren = h.split("(", 1)[0]
     if re.search(r"\]\s*$", pre_paren) and not re.search(r"\boperator\s*\[\s*\]\s*$", pre_paren):
         return None  # lambda: `[captures](...)`
-    if h.endswith("="):
-        return None  # aggregate initializer
+    if h.endswith(("=", ",")):
+        return None  # aggregate initializer, or a nested brace inside one: `{1, F(x), {2, 3}}`
     # Find the first top-level '(' whose preceding token is an identifier (or operator).
     # Mask operator symbols (operator<, operator->, ...) so they don't count as angle brackets.
     masked = re.sub(

@@ -190,14 +190,19 @@ Everything specific to one codebase lives in a **project profile**, a TOML file 
 * test layout for `discover-tests`
 * default `validate` build and test commands
 
-The built-in [`bitcoin-core`](mutant_rag/profiles/bitcoin-core.toml) profile is the default and
-reproduces the tool's earlier hardcoded behavior exactly (`tests/test_profile.py` checks this
-against a snapshot). Select another profile with `--project NAME|path.toml` on any command that
-takes `--runs-dir`:
+Built-in profiles:
+
+| `--project` | repository | notes |
+|---|---|---|
+| [`bitcoin-core`](mutant_rag/profiles/bitcoin-core.toml) (default) | bitcoin/bitcoin | reproduces the tool's earlier hardcoded behavior exactly (`tests/test_profile.py` checks this against a snapshot) |
+| [`secp256k1`](mutant_rag/profiles/secp256k1.toml) | bitcoin-core/secp256k1 | C; production code is mostly `*_impl.h` headers; `VERIFY_CHECK` and timing-only changes are not mutated; validation enables the recovery module, which is off by default |
+
+Select a profile with `--project NAME|path.toml` on any command that takes `--runs-dir`, plus
+`label`:
 
 ```bash
-python -m mutant_rag mine  --project ./secp256k1.toml --repo ~/src/secp256k1   # -> data/secp256k1/bugs.jsonl
-python -m mutant_rag index --project ./secp256k1.toml                          # -> data/secp256k1/index
+python -m mutant_rag mine  --project secp256k1 --repo ~/src/secp256k1   # -> data/secp256k1/bugs.jsonl
+python -m mutant_rag index --project secp256k1                          # -> data/secp256k1/index
 ```
 
 Each project keeps its data under `data/<project>/`: `bugs.jsonl` is the default for `mine --out`
@@ -370,7 +375,11 @@ compiles and runs a test in temporary worktrees and expects one `killed` and one
   pip install clang   # Python bindings; also needs a libclang library, e.g. `brew install llvm`
   python scripts/check_cpp_extractor.py --repo ~/src/bitcoin --build-dir build --fail-under 99.5
   python scripts/check_cpp_extractor.py --repo ~/src/bitcoin --files 'src/txmempool*'   # quick
+  python scripts/check_cpp_extractor.py --repo ~/src/secp256k1 --project secp256k1  # another profile
   ```
+
+  On libsecp256k1 (Dec 2026 master, default CMake build), all 930 function definitions match
+  exactly (524 in production code, 406 in tests), with none spurious.
 
   The build dir needs a `compile_commands.json` (`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`). A full run
   takes a few minutes. Add each new failure the script finds to `tests/test_cpp.py` as a regression

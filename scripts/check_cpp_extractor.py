@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Check mutant_rag.cpp.find_functions against libclang on a configured Bitcoin Core checkout.
+"""Check mutant_rag.cpp.find_functions against libclang on a configured checkout of a project.
 
-This is a development tool, not part of the pipeline. Run it when changing `mutant_rag/cpp.py`, or
-now and then against a newer Bitcoin Core, to find C++ shapes the heuristic extractor gets wrong.
+This is a development tool, not part of the pipeline. Run it when changing `mutant_rag/cpp.py` or a
+profile's [extractor] section, or now and then against a newer checkout, to find C/C++ shapes the
+heuristic extractor gets wrong.
 
 libclang parses every translation unit in the build's compile_commands.json with the real flags.
-Every outermost function definition with a `{...}` body that it sees in project files under src/
-(headers included, deduplicated across TUs) is compared with `find_functions` on the same file.
+Every outermost function definition with a `{...}` body that it sees in project files under the
+profile's source roots (headers included, vendored subtrees excluded, deduplicated across TUs) is
+compared with `find_functions` on the same file, using the profile's extractor configuration.
 
 Requirements (not project dependencies):
     pip install clang          # Python bindings; any recent version works with a newer libclang
     a libclang shared library  # e.g. Homebrew `llvm`, or Debian `libclang-dev`
 
 Usage:
-    python scripts/check_cpp_extractor.py --repo ~/src/bitcoin [--build-dir build] [--jobs 8]
+    python scripts/check_cpp_extractor.py --repo ~/src/bitcoin [--project bitcoin-core] [--build-dir build] [--jobs 8]
         [--files 'src/txmempool*'] [--examples 15] [--json report.json] [--fail-under 99.5]
 
 Outcomes per clang definition: exact (same start and end line), start_differs (same closing brace),
@@ -42,12 +44,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mutant_rag.cpp import find_functions, strip_comments_and_strings  # noqa: E402
 from mutant_rag.profile import load_profile  # noqa: E402
 
-PROFILE = load_profile("bitcoin-core")
-# Third-party subtrees: never part of what we extract from.
-EXTERNAL = ("src/leveldb/", "src/secp256k1/", "src/crc32c/", "src/minisketch/",
-            "src/ipc/libmultiprocess/", "src/crypto/ctaes/")
-assert all(p in PROFILE.vendored_prefixes for p in EXTERNAL)
-
+PROFILE = load_profile("bitcoin-core")  # replaced by --project, in every worker by _setup()
 _ci = None  # clang.cindex, imported in each process by _setup()
 _repo = ""
 
@@ -80,8 +77,9 @@ def find_resource_dir(libclang: str | None) -> str | None:
     return dirs[-1] if dirs else None
 
 
-def _setup(repo: str, libclang: str | None) -> None:
-    global _ci, _repo
+def _setup(repo: str, libclang: str | None, project: str = "bitcoin-core") -> None:
+    global _ci, _repo, PROFILE
+    PROFILE = load_profile(project)
     import clang.cindex as ci
     if libclang and not ci.Config.loaded:
         ci.Config.set_library_file(libclang)
@@ -92,10 +90,12 @@ def rel(path: str | None) -> str | None:
     if not path:
         return None
     p = os.path.realpath(path)
-    if not p.startswith(_repo + "/src/"):
-        return None  # generated files under the build dir, system headers
+    if not p.startswith(_repo + "/"):
+        return None  # system headers
     r = p[len(_repo) + 1:]
-    return None if r.startswith(EXTERNAL) else r
+    if not r.startswith(PROFILE.source_roots) or not PROFILE.is_source(r):
+        return None  # generated files under the build dir, scripts, ...
+    return None if PROFILE.is_vendored(r) else r
 
 
 def compile_args(entry: dict, resource_dir: str | None) -> list[str]:
@@ -239,7 +239,8 @@ def compare_file(path: str, src: str, defs: list, skipped: list, st: Counter, ex
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--repo", required=True, help="Bitcoin Core checkout")
+    ap.add_argument("--repo", required=True, help="checkout of the project")
+    ap.add_argument("--project", default="bitcoin-core", help="project profile: built-in name or .toml path")
     ap.add_argument("--build-dir", default="build", help="dir with compile_commands.json (relative to --repo)")
     ap.add_argument("--libclang", help="path to libclang.{so,dylib} (default: autodetect, or $LIBCLANG_PATH)")
     ap.add_argument("--resource-dir", help="clang resource dir (default: derived from --libclang)")
@@ -265,14 +266,14 @@ def main() -> int:
     resource_dir = args.resource_dir or find_resource_dir(libclang)
     print(f"libclang: {libclang or '(bindings default)'}\nresource dir: {resource_dir}", file=sys.stderr)
 
-    _setup(repo, libclang)
+    _setup(repo, libclang, args.project)
     entries = [e for e in json.loads(db_path.read_text()) if rel(e["file"])]
     if args.files:
         entries = [e for e in entries if any(fnmatch.fnmatch(rel(e["file"]), g) for g in args.files)]
     truth: dict[str, set] = defaultdict(set)
     skipped: dict[str, set] = defaultdict(set)
     failed_tus = []
-    with Pool(args.jobs, initializer=_setup, initargs=(repo, libclang)) as pool:
+    with Pool(args.jobs, initializer=_setup, initargs=(repo, libclang, args.project)) as pool:
         for i, (f, found, sk, errors) in enumerate(
                 pool.imap_unordered(parse_tu, [(e, resource_dir) for e in entries]), 1):
             if errors:

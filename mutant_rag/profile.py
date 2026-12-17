@@ -73,8 +73,13 @@ class ProjectProfile:
     # ---- C/C++ function extractor
     extractor: ExtractorConfig = field(default_factory=ExtractorConfig)
 
-    # ---- mining: rules added to the built-in commit-message heuristics
+    # ---- mining: rules added to the built-in commit-message heuristics, and size limits
     extra_score_rules: tuple[ScoreRule, ...] = ()
+    # Defaults for `mine --max-files/--max-changed-lines`, and the per-commit function cap. Projects
+    # that repeat one fix across several implementations of the same thing need higher limits.
+    mining_max_files: int = 3
+    mining_max_changed_lines: int = 60
+    mining_max_functions_per_commit: int = 3
 
     # ---- generation
     # Prompt text (indented continuation of requirement 2) naming code that must not be mutated.
@@ -181,6 +186,9 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
     )
     take("mining", "extra_rules", "extra_score_rules",
          lambda rs: tuple(ScoreRule(r["pattern"], float(r["weight"]), r["reason"]) for r in rs))
+    take("mining", "max_files", "mining_max_files", int)
+    take("mining", "max_changed_lines", "mining_max_changed_lines", int)
+    take("mining", "max_functions_per_commit", "mining_max_functions_per_commit", int)
     take("generation", "do_not_mutate", "do_not_mutate")
     take("generation", "logging_call_pattern", "logging_call_pattern")
     take("tests", "path_pattern", "test_path_pattern")

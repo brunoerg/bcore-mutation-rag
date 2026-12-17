@@ -232,3 +232,63 @@ def test_validate_uses_the_generation_profile(tiny, tmp_path):
 def test_missing_profile_file(capsys):
     assert main(["search", "--project", "/nonexistent/p.toml", "--file", "x.cpp"]) == 1
     assert "project profile file not found" in capsys.readouterr().err
+
+
+# ---- built-in profiles --------------------------------------------------------
+
+def test_every_builtin_profile_loads():
+    for name in available_profiles():
+        p = load_profile(name)
+        assert p.name == name and p.sha256 and p.display_name
+
+
+def test_secp256k1_profile():
+    p = load_profile("secp256k1")
+    assert (p.display_name, p.language, p.code_fence) == ("libsecp256k1", "C", "c")
+    production = ["src/secp256k1.c", "src/field_5x52_impl.h", "src/modules/musig/session_impl.h",
+                  "include/secp256k1.h", "src/impl/field_10x26.h", "src/num_gmp_impl.h"]
+    not_production = ["src/tests.c", "src/tests_exhaustive.c", "src/modules/ecdh/tests_impl.h",
+                      "src/modules/schnorrsig/tests_exhaustive_impl.h", "src/tests_common.h",
+                      "src/bench_internal.c", "src/modules/recovery/bench_impl.h", "src/modules/musig/vectors.h",
+                      "src/precomputed_ecmult.c", "src/ecmult_static_pre_g.h", "src/gen_context.c",
+                      "src/ctime_tests.c", "src/valgrind_ctime_test.c", "src/testrand_impl.h",
+                      "src/unit_test.c", "src/java/org_bitcoin_NativeSecp256k1.c",
+                      "src/wycheproof/ecdh_secp256k1_test.h", "src/field.cpp", "contrib/lax_der_parsing.c"]
+    assert [x for x in production if not p.is_production(x)] == []
+    assert [x for x in not_production if p.is_production(x)] == []
+    assert p.is_vendored("src/wycheproof/x.h") and not p.is_vendored("src/tests.c")
+    assert pr.path_selected("src/tests.c", None, True, p)  # --include-tests
+    assert {x: p.subsystem_for_path(x) for x in production} == {
+        "src/secp256k1.c": "api", "src/field_5x52_impl.h": "field", "src/modules/musig/session_impl.h": "musig",
+        "include/secp256k1.h": "api", "src/impl/field_10x26.h": "field", "src/num_gmp_impl.h": "num"}
+    assert p.subsystem_for_path("src/modules/schnorrsig/main_impl.h") == "schnorrsig"
+    assert p.subsystem_for_path("src/modules/schnorr/main_impl.h") == "schnorr"
+    assert p.test_kind("src/tests_exhaustive.c") == "unit" and p.test_kind("src/ctime_tests.c") == "other"
+
+    assert mining.score_message("Fix integer overflow in ecmult_multi_var when n is large", p)[0] == 3.0
+    assert mining.score_message("tests: fix crash in test_ecmult", p)[0] < 2.0
+    assert mining.score_message("Make secp256k1_fe_sqrt constant time", p) == (0.0, ["constant time (+0)"])
+    assert (p.mining_max_files, p.mining_max_functions_per_commit) == (6, 6)
+
+    assert "valid C.\n" in generation.build_prompt(
+        load_target(ROOT / "examples" / "target_mempool.cpp", repo=ROOT, profile=p), [], 1, 3, profile=p)
+    assert "VERIFY_CHECK" in p.do_not_mutate and p.do_not_mutate.startswith("   Do NOT")
+    assert "RECOVERY=ON" in p.build_cmd and p.test_cmds == ("build/bin/tests -j=8", "build/bin/exhaustive_tests")
+
+
+def test_mining_limits_default_to_the_profile(history, monkeypatch):
+    repo, _ = history
+    seen = {}
+
+    def fake_mine(repo, cfg, stats, profile):
+        seen.update(max_files=cfg.max_files, max_changed_lines=cfg.max_changed_lines,
+                    max_functions=cfg.max_functions_per_commit, paths=cfg.paths)
+        return iter(())
+
+    monkeypatch.setattr(mining, "mine", fake_mine)
+    assert main(["mine", "--project", "secp256k1", "--repo", str(repo), "--out", str(repo / "b.jsonl"),
+                 "--runs-dir", str(repo / "runs")]) == 0
+    assert seen == {"max_files": 6, "max_changed_lines": 60, "max_functions": 6, "paths": ["src/", "include/"]}
+    assert main(["mine", "--repo", str(repo), "--out", str(repo / "b.jsonl"), "--runs-dir", str(repo / "runs"),
+                 "--max-files", "2"]) == 0
+    assert seen["max_files"] == 2 and seen["max_functions"] == 3 and seen["paths"] == ["src/"]
