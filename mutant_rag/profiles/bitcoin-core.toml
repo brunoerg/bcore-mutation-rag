@@ -1,0 +1,109 @@
+# Project profile for Bitcoin Core (https://github.com/bitcoin/bitcoin).
+# Every Bitcoin Core-specific assumption of the pipeline lives here; see mutant_rag/profile.py.
+
+name = "bitcoin-core"
+display_name = "Bitcoin Core"
+language = "C++"
+code_fence = "cpp"
+
+[sources]
+extensions = [".cpp", ".cc", ".cxx", ".h", ".hpp"]
+roots = ["src/"]
+vendored = [
+    "src/leveldb/", "src/secp256k1/", "src/crc32c/", "src/minisketch/", "src/univalue/",
+    "src/ipc/libmultiprocess/", "src/crypto/ctaes/",
+]
+non_production = ["src/test/", "src/bench/", "src/qt/test/", "src/wallet/test/"]
+non_production_patterns = ['(_tests?|_fuzz)\.(cpp|h)$']
+
+[subsystems]
+default = "other"
+# Ordered: first matching prefix wins.
+rules = [
+    ["src/wallet/", "wallet"],
+    ["src/qt/", "gui"],
+    ["src/rpc/", "rpc"],
+    ["src/script/", "script"],
+    ["src/consensus/", "consensus"],
+    ["src/policy/", "policy"],
+    ["src/node/", "node"],
+    ["src/kernel/", "kernel"],
+    ["src/index/", "index"],
+    ["src/crypto/", "crypto"],
+    ["src/util/", "util"],
+    ["src/primitives/", "primitives"],
+    ["src/interfaces/", "interfaces"],
+    ["src/ipc/", "ipc"],
+    ["src/zmq/", "zmq"],
+    ["src/test/", "test"],
+    ["src/bench/", "bench"],
+    ["src/net_processing", "p2p"],
+    ["src/net", "p2p"],
+    ["src/addrman", "p2p"],
+    ["src/netaddress", "p2p"],
+    ["src/protocol", "p2p"],
+    ["src/headerssync", "p2p"],
+    ["src/txmempool", "mempool"],
+    ["src/txorphanage", "mempool"],
+    ["src/validation", "validation"],
+    ["src/chain", "validation"],
+    ["src/coins", "validation"],
+    ["src/txdb", "validation"],
+    ["src/pow", "consensus"],
+    ["src/dbwrapper", "storage"],
+    ["src/flatfile", "storage"],
+    ["src/init", "init"],
+    ["src/common/", "common"],
+    ["src/serialize", "serialization"],
+    ["src/streams", "serialization"],
+    ["src/http", "rpc"],
+    ["src/bitcoin-cli", "cli"],
+    ["src/psbt", "psbt"],
+    ["src/key", "keys"],
+    ["src/pubkey", "keys"],
+]
+
+[extractor]
+# Clang thread-safety / attribute macros that precede brace-initialized members.
+annotation_macros = [
+    "GUARDED_BY", "PT_GUARDED_BY", "EXCLUSIVE_LOCKS_REQUIRED", "SHARED_LOCKS_REQUIRED",
+    "LOCKS_EXCLUDED", "ACQUIRED_AFTER", "ACQUIRED_BEFORE", "LOCK_RETURNED",
+    "EXCLUSIVE_LOCK_FUNCTION", "UNLOCK_FUNCTION", "LIFETIMEBOUND", "ALIGNAS",
+]
+# Brace-bodied macros with no parameter list, mapped to the function they define.
+body_macros = { MAIN_FUNCTION = "main" }
+
+[mining]
+# Added to the built-in commit-message rules in mining.py (none needed for Bitcoin Core).
+extra_rules = []
+
+[generation]
+do_not_mutate = """
+   Do NOT mutate logging or printing: leave LogPrintf/LogPrint/LogInfo/LogDebug/LogTrace/\
+LogWarning/LogError/LogPrintLevel/WalletLogPrintf calls, printf/fprintf, and std::cout/std::cerr \
+output untouched (their format strings, arguments, and whether they run). Log output is not \
+tested, so such mutants are useless. Target the surrounding program logic instead.
+"""
+logging_call_pattern = '''\b(?:\w+::)*(?:Wallet)?Log(?:Printf|Print|PrintLevel|PrintfCategory|Info|Debug|Trace|Warning|Error)(?:RateLimited)?\s*\(|(?<![\w.>:])(?:std::)?(?:printf|fprintf|puts)\s*\('''
+
+[tests]
+path_pattern = '(?:^|/)(?:tests?|fuzz)(?:/|$)|_tests?\.|test_[^/]+\.(?:cpp|cc|h|py)$'
+extensions = [".cpp", ".cc", ".cxx", ".h", ".hpp", ".py"]
+# Ordered (kind, regex on the lower-cased path); first match wins, else "other".
+kinds = [
+    ["fuzz", '/fuzz/|^src/test/fuzz'],
+    ["functional", 'functional|\.py$'],
+    ["unit", '/tests?/|^tests?/'],
+]
+locations = [
+    "C++ unit tests (e.g. `src/test/`)",
+    "Python functional tests (e.g. `test/functional/`) that reach it indirectly via RPC/P2P/options",
+    "Fuzz harnesses (e.g. `src/test/fuzz/`) if relevant",
+]
+assertion_examples = "`BOOST_CHECK*`, `assert_equal`, RPC error checks, etc."
+cmd_examples = "build/bin/test_bitcoin --run_test=... or build/test/functional/....py"
+
+[validation]
+# No defaults: the right build and test targets depend on the function under test, e.g.
+# build_cmd = "cmake -B build -DBUILD_GUI=OFF && cmake --build build -j8 --target test_bitcoin"
+# test_cmds = ["build/bin/test_bitcoin --run_test=mempool_tests"]

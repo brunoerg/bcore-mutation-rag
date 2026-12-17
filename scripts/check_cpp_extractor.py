@@ -40,12 +40,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mutant_rag.cpp import find_functions, strip_comments_and_strings  # noqa: E402
-from mutant_rag.mining import EXCLUDED_PREFIXES, is_production_cpp  # noqa: E402
+from mutant_rag.profile import load_profile  # noqa: E402
 
+PROFILE = load_profile("bitcoin-core")
 # Third-party subtrees: never part of what we extract from.
 EXTERNAL = ("src/leveldb/", "src/secp256k1/", "src/crc32c/", "src/minisketch/",
             "src/ipc/libmultiprocess/", "src/crypto/ctaes/")
-assert all(p in EXCLUDED_PREFIXES for p in EXTERNAL)
+assert all(p in PROFILE.vendored_prefixes for p in EXTERNAL)
 
 _ci = None  # clang.cindex, imported in each process by _setup()
 _repo = ""
@@ -195,7 +196,7 @@ def compare_file(path: str, src: str, defs: list, skipped: list, st: Counter, ex
     outer = {r: kn for r, kn in bodied.items()
              if not any(o != r and o[0] <= r[0] and r[1] <= o[1] for o in bodied)}
 
-    heur = find_functions(src)
+    heur = find_functions(src, PROFILE.extractor)
     by_end = defaultdict(list)
     for f in heur:
         by_end[f.end_line].append(f)
@@ -293,7 +294,7 @@ def main() -> int:
     for path in sorted(truth):
         if args.files and not any(fnmatch.fnmatch(path, g) for g in args.files):
             continue
-        scope = "production" if is_production_cpp(path) else "test"
+        scope = "production" if PROFILE.is_production(path) else "test"
         stats[scope]["files"] += 1
         src = Path(repo, path).read_text(errors="replace")
         compare_file(path, src, sorted(truth[path]), sorted(skipped.get(path, [])),

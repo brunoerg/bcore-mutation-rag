@@ -1,13 +1,14 @@
-"""Mine candidate bug-fixing commits from a local Bitcoin Core clone.
+"""Mine candidate bug-fixing commits from a local git clone.
 
 Mining is read-only: it only runs `git log`, `git show` and `git diff`.
 
 A commit becomes a *candidate* when its message scores above a threshold
 (weighted positive bug indicators minus negative indicators such as typo,
-doc, lint, refactor, scripted-diff, move-only) AND its production C++ change
-is small. Every mined record is stored with label `unreviewed`; only records
-a human marks `confirmed_bug` (see `label`) are indexed by default. The score
-and the matched reasons are stored so the heuristic itself can be audited.
+doc, lint, refactor, scripted-diff, move-only) AND its production source change
+is small (what counts as production source comes from the project profile).
+Every mined record is stored with label `unreviewed`; only records a human
+marks `confirmed_bug` (see `label`) are indexed by default. The score and the
+matched reasons are stored so the heuristic itself can be audited.
 """
 
 from __future__ import annotations
@@ -15,11 +16,12 @@ from __future__ import annotations
 import difflib
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from .cpp import function_at_line, function_by_name, is_cpp_source, subsystem_for_path
+from .cpp import ExtractorConfig, function_at_line, function_by_name
+from .profile import ProjectProfile, default_profile
 from .records import BugRecord, make_record_id
 
 POSITIVE = [
@@ -57,12 +59,6 @@ NEGATIVE = [
     (r"\b(log|logging|log message)\b", -0.5, "logging"),
 ]
 
-# Vendored subtrees and non-production code are never mined as bug locations.
-EXCLUDED_PREFIXES = (
-    "src/test/", "src/bench/", "src/leveldb/", "src/secp256k1/", "src/crc32c/", "src/minisketch/",
-    "src/univalue/", "src/ipc/libmultiprocess/", "src/qt/test/", "src/wallet/test/", "src/crypto/ctaes/",
-)
-
 
 @dataclass
 class MiningConfig:
@@ -72,10 +68,10 @@ class MiningConfig:
     max_commits: int | None = None  # commits scanned by git log
     max_candidates: int | None = None
     min_score: float = 2.0
-    max_files: int = 3  # production C++ files changed
-    max_changed_lines: int = 60  # production C++ lines added+deleted
+    max_files: int = 3  # production source files changed
+    max_changed_lines: int = 60  # production source lines added+deleted
     max_functions_per_commit: int = 3
-    paths: list[str] = field(default_factory=lambda: ["src/"])
+    paths: list[str] | None = None  # git log pathspec; default: the profile's source roots
 
 
 @dataclass
@@ -87,10 +83,11 @@ class CommitInfo:
     numstat: list[tuple[int, int, str]]  # (added, deleted, path); binary files skipped
 
 
-def score_message(message: str) -> tuple[float, list[str]]:
+def score_message(message: str, profile: ProjectProfile | None = None) -> tuple[float, list[str]]:
+    profile = profile or default_profile()
     subject = message.strip().splitlines()[0] if message.strip() else ""
     score, reasons = 0.0, []
-    for pat, w, why in POSITIVE + NEGATIVE:
+    for pat, w, why in POSITIVE + NEGATIVE + [r.as_tuple() for r in profile.extra_score_rules]:
         # Prefix rules (anchored) apply to the subject; others to the whole message,
         # but negative indicators only count in the subject to avoid penalizing long
         # explanations that merely mention "comment" or "log".
@@ -101,9 +98,9 @@ def score_message(message: str) -> tuple[float, list[str]]:
     return score, reasons
 
 
-def is_production_cpp(path: str) -> bool:
-    return (path.startswith("src/") and is_cpp_source(path) and not path.startswith(EXCLUDED_PREFIXES)
-            and not re.search(r"(_tests?|_fuzz)\.(cpp|h)$", path))
+def is_production_source(path: str, profile: ProjectProfile | None = None) -> bool:
+    """Vendored subtrees, tests and benches are never mined as bug locations."""
+    return (profile or default_profile()).is_production(path)
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> str:
@@ -114,7 +111,7 @@ def _git(repo: Path, *args: str, check: bool = True) -> str:
     return out.stdout
 
 
-def iter_commits(repo: Path, cfg: MiningConfig) -> Iterator[CommitInfo]:
+def iter_commits(repo: Path, cfg: MiningConfig, profile: ProjectProfile | None = None) -> Iterator[CommitInfo]:
     args = ["log", "--no-merges", "--format=%x1e%H%x1f%P%x1f%aI%x1f%B%x1d", "--numstat"]
     if cfg.since:
         args.append(f"--since={cfg.since}")
@@ -122,7 +119,8 @@ def iter_commits(repo: Path, cfg: MiningConfig) -> Iterator[CommitInfo]:
         args.append(f"--until={cfg.until}")
     if cfg.max_commits:
         args.append(f"-n{cfg.max_commits}")
-    args += [cfg.rev, "--", *cfg.paths]
+    paths = cfg.paths if cfg.paths is not None else list((profile or default_profile()).source_roots)
+    args += [cfg.rev, "--", *paths]
     for chunk in _git(repo, *args).split("\x1e"):
         if not chunk.strip():
             continue
@@ -151,7 +149,8 @@ def function_diff(buggy: str, fixed: str, path: str) -> str:
     ))
 
 
-def extract_function_pairs(repo: Path, commit: CommitInfo, path: str) -> list[tuple[str, str, str]]:
+def extract_function_pairs(repo: Path, commit: CommitInfo, path: str,
+                           extractor: ExtractorConfig | None = None) -> list[tuple[str, str, str]]:
     """Return (function_name, buggy_code, fixed_code) for functions changed in `path`."""
     parent = commit.parents[0]
     old_src = _git(repo, "show", f"{parent}:{path}", check=False)
@@ -164,16 +163,16 @@ def extract_function_pairs(repo: Path, commit: CommitInfo, path: str) -> list[tu
     found: dict[str, list] = {}
     for os_, _ol, ns, _nl in changed_ranges(diff):
         # For pure insertions/deletions git reports the line *before* the change.
-        fo = function_at_line(old_src, max(os_, 1))
-        fn = function_at_line(new_src, max(ns, 1))
+        fo = function_at_line(old_src, max(os_, 1), extractor)
+        fn = function_at_line(new_src, max(ns, 1), extractor)
         for side, f in ((0, fo), (1, fn)):
             if f is not None:
                 slot = found.setdefault(f.name, [None, None])
                 slot[side] = slot[side] or f
     pairs = []
     for name, (fo, fn) in found.items():
-        fo = fo or function_by_name(old_src, name)
-        fn = fn or function_by_name(new_src, name)
+        fo = fo or function_by_name(old_src, name, extractor)
+        fn = fn or function_by_name(new_src, name, extractor)
         if fo is None or fn is None:
             continue  # function added or removed by the commit
         buggy, fixed = fo.text(old_src), fn.text(new_src)
@@ -195,19 +194,21 @@ class MiningStats:
         return dict(self.__dict__)
 
 
-def mine(repo: str | Path, cfg: MiningConfig, stats: MiningStats | None = None) -> Iterator[BugRecord]:
+def mine(repo: str | Path, cfg: MiningConfig, stats: MiningStats | None = None,
+         profile: ProjectProfile | None = None) -> Iterator[BugRecord]:
+    profile = profile or default_profile()
     repo = Path(repo).resolve()
     stats = stats if stats is not None else MiningStats()
     n_candidates = 0
-    for c in iter_commits(repo, cfg):
+    for c in iter_commits(repo, cfg, profile):
         stats.scanned += 1
         if not c.parents:
             continue
-        score, reasons = score_message(c.message)
+        score, reasons = score_message(c.message, profile)
         if score < cfg.min_score:
             continue
         stats.message_candidates += 1
-        prod = [(a, d, p) for a, d, p in c.numstat if is_production_cpp(p)]
+        prod = [(a, d, p) for a, d, p in c.numstat if profile.is_production(p)]
         touched_tests = any("test" in p for _, _, p in c.numstat)
         churn = sum(a + d for a, d, _ in prod)
         if not prod or len(prod) > cfg.max_files or churn > cfg.max_changed_lines:
@@ -216,7 +217,7 @@ def mine(repo: str | Path, cfg: MiningConfig, stats: MiningStats | None = None) 
         if touched_tests:
             score += 1.0
             reasons.append("adds/changes tests (+1)")
-        pairs = [(p, *fp) for _, _, p in prod for fp in extract_function_pairs(repo, c, p)]
+        pairs = [(p, *fp) for _, _, p in prod for fp in extract_function_pairs(repo, c, p, profile.extractor)]
         if not pairs:
             stats.no_function += 1
             continue
@@ -229,7 +230,7 @@ def mine(repo: str | Path, cfg: MiningConfig, stats: MiningStats | None = None) 
                 id=make_record_id(c.sha, path, name), commit_sha=c.sha, parent_sha=c.parents[0],
                 file_path=path, function_name=name, commit_message=c.message,
                 buggy_code=buggy, fixed_code=fixed, diff=function_diff(buggy, fixed, path),
-                subsystem=subsystem_for_path(path), author_date=c.date,
+                subsystem=profile.subsystem_for_path(path), author_date=c.date,
                 candidate_score=score, candidate_reasons=reasons, source="mined",
             )
         n_candidates += 1

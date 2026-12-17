@@ -3,7 +3,7 @@ import io
 import pytest
 
 from mutant_rag.labeling import interactive_review, label_stats, set_label
-from mutant_rag.mining import MiningConfig, MiningStats, is_production_cpp, mine, score_message
+from mutant_rag.mining import MiningConfig, MiningStats, is_production_source, mine, score_message
 from mutant_rag.records import CONFIRMED, REJECTED, UNREVIEWED, load_records, write_jsonl
 
 from .conftest import git
@@ -58,12 +58,12 @@ def test_score_message():
     assert s_typo < 2 and s_scripted < 2
 
 
-def test_is_production_cpp():
-    assert is_production_cpp("src/wallet/spend.cpp")
-    assert not is_production_cpp("src/test/util_tests.cpp")
-    assert not is_production_cpp("src/wallet/test/spend_tests.cpp")
-    assert not is_production_cpp("src/leveldb/db/db_impl.cc")
-    assert not is_production_cpp("doc/release-notes.md")
+def test_is_production_source():
+    assert is_production_source("src/wallet/spend.cpp")
+    assert not is_production_source("src/test/util_tests.cpp")
+    assert not is_production_source("src/wallet/test/spend_tests.cpp")
+    assert not is_production_source("src/leveldb/db/db_impl.cc")
+    assert not is_production_source("doc/release-notes.md")
 
 
 def test_mine_extracts_only_real_candidate(history):

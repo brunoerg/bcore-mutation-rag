@@ -20,16 +20,21 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from .llm import CLIClient, LLMError
+from .profile import ProjectProfile, default_profile
 from .records import TRIAGE_VERDICTS, BugRecord
 
 TRIAGE_PROMPT_VERSION = 1
 MAX_DIFF_CHARS = 4000
 MAX_MESSAGE_CHARS = 2500
 
-TRIAGE_SYSTEM = """\
-You are an expert Bitcoin Core reviewer building a dataset of historical bug fixes for \
+_TRIAGE_SYSTEM = """\
+You are an expert {project} reviewer building a dataset of historical bug fixes for \
 mutation-testing research. You have no tools; judge only from the text given and answer \
 only with the requested JSON object. Be conservative: precision matters more than recall."""
+
+
+def triage_system_prompt(profile: ProjectProfile | None = None) -> str:
+    return _TRIAGE_SYSTEM.format(project=(profile or default_profile()).display_name)
 
 TRIAGE_SCHEMA = {
     "type": "object",
@@ -130,7 +135,8 @@ def apply_results(batch: list[BugRecord], results: list[dict], model: str, run_i
 
 
 def triage(records: Iterable[BugRecord], client: CLIClient, run_id: str, batch_size: int = 5,
-           on_batch: Callable[[BatchOutcome], None] | None = None) -> list[BatchOutcome]:
+           on_batch: Callable[[BatchOutcome], None] | None = None,
+           profile: ProjectProfile | None = None) -> list[BatchOutcome]:
     """Triage records in batches, mutating their triage_* fields.
 
     `on_batch` runs after every batch (used to persist progress), so an
@@ -138,13 +144,14 @@ def triage(records: Iterable[BugRecord], client: CLIClient, run_id: str, batch_s
     are recorded and the run continues.
     """
     records = list(records)
+    sys_prompt = triage_system_prompt(profile)
     model_label = client.config.model or "cli-default"
     outcomes = []
     for i in range(0, len(records), batch_size):
         batch = records[i:i + batch_size]
         out = BatchOutcome([r.id for r in batch], build_triage_prompt(batch))
         try:
-            resp = client.run_json(out.prompt, TRIAGE_SCHEMA, system_prompt=TRIAGE_SYSTEM)
+            resp = client.run_json(out.prompt, TRIAGE_SCHEMA, system_prompt=sys_prompt)
             out.response = resp.to_dict()
             model = ",".join(resp.models_used) or model_label
             results = resp.structured.get("results", []) if isinstance(resp.structured, dict) else []
