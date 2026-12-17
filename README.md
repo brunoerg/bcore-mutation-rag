@@ -1,6 +1,7 @@
 # mutant_rag — historical-bug-based mutation testing for Bitcoin Core
 
-Given a C++ function from Bitcoin Core, `mutant_rag` retrieves similar
+Given a C++ function from Bitcoin Core (or from another C/C++ project, see
+[Project profiles](#project-profiles)), `mutant_rag` retrieves similar
 **historical bug fixes** from the project's git history. It then asks an LLM (through the
 Claude Code, Codex or opencode CLI) to generate **realistic mutants** that re-introduce analogous faults. Each mutant
 is a unified diff with an explanation and the historical commits that inspired it.
@@ -175,6 +176,34 @@ A suggested protocol for research use: triage everything, hand-label the `uncert
 audit a random sample of ~30–50 confident verdicts, and report that agreement alongside results.
 Optionally, run experiments on both the human-only and human+triage datasets.
 
+## Project profiles
+
+Everything specific to one codebase lives in a **project profile**, a TOML file read by
+`mutant_rag/profile.py`:
+
+* source layout: file extensions, source roots, vendored subtrees, and test/bench paths
+* the path → subsystem map
+* macros the function extractor has to know (thread-safety annotations, `MAIN_FUNCTION`)
+* extra commit-message scoring rules for mining
+* prompt wording (project name, language, code fence) and code that must not be mutated
+  (logging)
+* test layout for `discover-tests`
+* default `validate` build and test commands
+
+The built-in [`bitcoin-core`](mutant_rag/profiles/bitcoin-core.toml) profile is the default and
+reproduces the tool's earlier hardcoded behavior exactly (`tests/test_profile.py` checks this
+against a snapshot). Select another profile with `--project NAME|path.toml` on any command that
+takes `--runs-dir`:
+
+```bash
+python -m mutant_rag mine --project ./secp256k1.toml --repo ~/src/secp256k1 --out data/secp/bugs.jsonl
+```
+
+All fields except `name` are optional, and unknown keys are rejected. Runs record the profile's
+name, path and SHA-256 in `run.json`, and generation runs also record them in the mutants file.
+`validate` reuses the profile the mutants were generated with, so its `[validation]` defaults
+apply without repeating `--build-cmd`/`--test-cmd`.
+
 ## Record format (`data/bugs.jsonl`)
 
 One JSON object per line, one per (commit, file, function):
@@ -348,7 +377,8 @@ compiles and runs a test in temporary worktrees and expects one `killed` and one
 ```
 mutant_rag/
   records.py     BugRecord schema, JSONL I/O, label constants
-  cpp.py         C++ function extraction, subsystem mapping
+  profile.py     project profiles (profiles/*.toml): everything specific to one codebase
+  cpp.py         C/C++ function extraction (project macros come from the profile)
   mining.py      git mining + candidate heuristics
   triage.py      LLM-assisted pre-classification of candidates
   labeling.py    interactive / scripted manual validation, review queues, agreement stats

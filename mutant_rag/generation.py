@@ -15,6 +15,7 @@ import re
 from dataclasses import asdict, dataclass, field
 
 from .llm import CLIClient
+from .profile import ProjectProfile, default_profile
 from .retrieval import RetrievedBug
 from .target import Target
 from .test_context import DEFAULT_MAX_PROMPT_CHARS, format_test_context_prompt
@@ -23,10 +24,15 @@ PROMPT_VERSION = 5  # 5: optional changed-lines (PR/diff) section
 MAX_EXAMPLE_DIFF_CHARS = 3000
 MAX_TEST_CONTEXT_CHARS = DEFAULT_MAX_PROMPT_CHARS
 
-SYSTEM_PROMPT = """\
-You are a mutation-testing assistant for Bitcoin Core (C++). You generate realistic \
+_SYSTEM_PROMPT = """\
+You are a mutation-testing assistant for {project} ({language}). You generate realistic \
 mutants: small, plausible faults of the kind real developers introduced and later fixed. \
 You never have tool access and must answer only with the requested JSON object."""
+
+
+def system_prompt(profile: ProjectProfile | None = None) -> str:
+    profile = profile or default_profile()
+    return _SYSTEM_PROMPT.format(project=profile.display_name, language=profile.language)
 
 MUTANT_SCHEMA = {
     "type": "object",
@@ -94,7 +100,8 @@ def _changed_lines_section(target: Target, changed_lines: list[int], context_lin
 
 def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, max_changed_lines: int,
                  test_context: dict | None = None, changed_lines: list[int] | None = None,
-                 context_lines: int = 0) -> str:
+                 context_lines: int = 0, profile: ProjectProfile | None = None) -> str:
+    profile = profile or default_profile()
     req7 = (
         "7. Test-gap focus: an EXISTING TEST COVERAGE summary is provided below. Prefer "
         "historical-bug-analogous faults targeting untested edge cases, unchecked invariants, "
@@ -114,11 +121,8 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
         "2. Behavior-changing: the mutant must change runtime behavior for some reachable input. "
         "Do NOT produce refactorings, renamings, comment/whitespace-only changes, or edits "
         "you believe are semantically equivalent.\n"
-        "   Do NOT mutate logging or printing: leave LogPrintf/LogPrint/LogInfo/LogDebug/LogTrace/"
-        "LogWarning/LogError/LogPrintLevel/WalletLogPrintf calls, printf/fprintf, and std::cout/std::cerr "
-        "output untouched (their format strings, arguments, and whether they run). Log output is not "
-        "tested, so such mutants are useless. Target the surrounding program logic instead.\n"
-        "3. Must still compile: keep types, names and syntax valid C++.\n"
+        + profile.do_not_mutate
+        + f"3. Must still compile: keep types, names and syntax valid {profile.language}.\n"
         "4. `original_snippet` must be copied VERBATIM from the target function (including indentation) "
         "and must occur exactly once in it. Prefer whole lines.\n"
         "5. Cite the historical bug IDs that inspired each mutant, copying each full ID exactly as written "
@@ -143,7 +147,7 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
         parts.append(format_test_context_prompt(test_context, max_chars=MAX_TEST_CONTEXT_CHARS))
     parts.append(
         f"# Target function\n\nFile: {target.repo_relpath} (subsystem: {target.subsystem})\n\n"
-        f"```cpp\n{target.code}\n```\n"
+        f"```{profile.code_fence}\n{target.code}\n```\n"
     )
     if changed_lines:
         parts.append(_changed_lines_section(target, changed_lines, context_lines))
@@ -250,12 +254,13 @@ def _touches(region_lines: range, allowed: set[int], context_lines: int) -> bool
 
 def postprocess(raw_mutants: list[dict], target: Target, examples: list[RetrievedBug],
                 max_changed_lines: int, changed_lines: list[int] | None = None,
-                context_lines: int = 0) -> list[Mutant]:
+                context_lines: int = 0, profile: ProjectProfile | None = None) -> list[Mutant]:
     """Turn Claude's snippet pairs into patches; reject invalid ones with a reason.
 
     With `changed_lines` (file line numbers), a mutant whose replaced region is farther than
     `context_lines` from every changed line is rejected as `outside_pr_diff`.
     """
+    log_pattern = (profile or default_profile()).logging_call_pattern
     allowed = set(changed_lines or ())
     known = {ex.record.id: ex.record.commit_sha for ex in examples}
     seen_patches: set[str] = set()
@@ -288,7 +293,7 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
                 m.status, m.reject_reason = "rejected", "no_change"
             elif _normalize_ws(new_func) == _normalize_ws(func):
                 m.status, m.reject_reason = "rejected", "whitespace_only"
-            elif _normalize_ws(strip_logging(new_func)) == _normalize_ws(strip_logging(func)):
+            elif _normalize_ws(strip_logging(new_func, log_pattern)) == _normalize_ws(strip_logging(func, log_pattern)):
                 m.status, m.reject_reason = "rejected", "logging_only"
             elif m.changed_lines > max_changed_lines:
                 m.status, m.reject_reason = "rejected", f"not_localized ({m.changed_lines} lines changed)"
@@ -310,13 +315,9 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
     return out
 
 
-# Statements whose only effect is log/console output. Bitcoin Core's tests don't assert on
-# these, so mutants confined to them survive without telling us anything about test quality.
-_LOG_CALL_RE = re.compile(
-    r"\b(?:\w+::)*(?:Wallet)?Log(?:Printf|Print|PrintLevel|PrintfCategory|Info|Debug|Trace|Warning|Error)"
-    r"(?:RateLimited)?\s*\("
-    r"|(?<![\w.>:])(?:std::)?(?:printf|fprintf|puts)\s*\("
-)
+# Statements whose only effect is log/console output (the call pattern comes from the project
+# profile). Tests rarely assert on these, so mutants confined to them survive without telling us
+# anything about test quality.
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 _STREAM_RE = re.compile(r"\bstd::(?:cout|cerr|clog)\b")
 
@@ -349,18 +350,20 @@ def _statement_end(s: str, i: int, paren_depth: int) -> int:
     return i
 
 
-def strip_logging(code: str) -> str:
+def strip_logging(code: str, log_call_pattern: str | None = None) -> str:
     """Remove logging/printing statements so changes confined to them compare equal."""
+    log_call_re = re.compile(log_call_pattern if log_call_pattern is not None
+                             else default_profile().logging_call_pattern)
     code = _COMMENT_RE.sub("", code)
     out, i = [], 0
     while True:
-        m1, m2 = _LOG_CALL_RE.search(code, i), _STREAM_RE.search(code, i)
+        m1, m2 = log_call_re.search(code, i), _STREAM_RE.search(code, i)
         m = min((x for x in (m1, m2) if x), key=lambda x: x.start(), default=None)
         if m is None:
             out.append(code[i:])
             return "".join(out)
         out.append(code[i:m.start()])
-        i = _statement_end(code, m.end(), 1 if m.re is _LOG_CALL_RE else 0)
+        i = _statement_end(code, m.end(), 1 if m.re is log_call_re else 0)
 
 
 def _normalize_ws(s: str) -> str:
@@ -379,11 +382,12 @@ class GenerationResult:
 def generate(target: Target, examples: list[RetrievedBug], client: CLIClient,
              n_mutants: int = 5, max_changed_lines: int = 3,
              test_context: dict | None = None, changed_lines: list[int] | None = None,
-             context_lines: int = 0) -> GenerationResult:
+             context_lines: int = 0, profile: ProjectProfile | None = None) -> GenerationResult:
+    profile = profile or default_profile()
     prompt = build_prompt(target, examples, n_mutants, max_changed_lines, test_context=test_context,
-                          changed_lines=changed_lines, context_lines=context_lines)
+                          changed_lines=changed_lines, context_lines=context_lines, profile=profile)
     schema = mutant_schema(with_test_context=test_context is not None)
-    resp = client.run_json(prompt, schema, system_prompt=SYSTEM_PROMPT)
+    resp = client.run_json(prompt, schema, system_prompt=system_prompt(profile))
     raw = resp.structured.get("mutants", []) if isinstance(resp.structured, dict) else []
-    mutants = postprocess(raw, target, examples, max_changed_lines, changed_lines, context_lines)
+    mutants = postprocess(raw, target, examples, max_changed_lines, changed_lines, context_lines, profile)
     return GenerationResult(prompt, mutants, resp.to_dict())

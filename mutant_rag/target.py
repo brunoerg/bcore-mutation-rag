@@ -1,4 +1,4 @@
-"""Loading the C++ target function that mutants will be generated for."""
+"""Loading the C/C++ target function that mutants will be generated for."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cpp import find_functions, function_at_line, function_by_name, subsystem_for_path
+from .cpp import find_functions, function_at_line, function_by_name
+from .profile import ProjectProfile, default_profile
 
 
 class TargetError(ValueError):
@@ -56,22 +57,25 @@ def _git_toplevel(path: Path) -> Path | None:
 
 
 def load_target(file: str | Path, function: str | None = None, line: int | None = None,
-                repo: str | Path | None = None, subsystem: str | None = None) -> Target:
+                repo: str | Path | None = None, subsystem: str | None = None,
+                profile: ProjectProfile | None = None) -> Target:
+    profile = profile or default_profile()
+    cfg = profile.extractor
     path = Path(file).resolve()
     if not path.is_file():
         raise TargetError(f"target file not found: {file}")
     text = path.read_text(encoding="utf-8")
 
     if function:
-        fn = function_by_name(text, function)
+        fn = function_by_name(text, function, cfg)
         if fn is None:
             raise TargetError(f"function {function!r} not found in {file}")
     elif line:
-        fn = function_at_line(text, line)
+        fn = function_at_line(text, line, cfg)
         if fn is None:
             raise TargetError(f"no function encloses line {line} in {file}")
     else:
-        funcs = find_functions(text)
+        funcs = find_functions(text, cfg)
         if len(funcs) > 1:
             names = ", ".join(f.name for f in funcs[:15])
             raise TargetError(f"{file} defines {len(funcs)} functions; pick one with --function or --line "
@@ -93,4 +97,4 @@ def load_target(file: str | Path, function: str | None = None, line: int | None 
         rel = path.name
 
     return Target(path, text, start, end, name, sl, el, repo_path, rel,
-                  subsystem or subsystem_for_path(rel))
+                  subsystem or profile.subsystem_for_path(rel))

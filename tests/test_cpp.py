@@ -1,5 +1,7 @@
-from mutant_rag.cpp import (find_functions, function_at_line, function_by_name, strip_comments_and_strings,
-                            subsystem_for_path)
+from mutant_rag.cpp import find_functions, function_at_line, function_by_name, strip_comments_and_strings
+from mutant_rag.profile import load_profile
+
+subsystem_for_path = load_profile("bitcoin-core").subsystem_for_path
 
 SRC = r'''
 #include <vector>
@@ -57,6 +59,7 @@ def test_function_text_and_lines():
 
 def test_function_by_unqualified_name():
     assert function_by_name(SRC, "Check").name == "CTxMemPool::Check"
+    assert function_by_name(SRC, "Other::Check") is None
     assert function_by_name(SRC, "Nope") is None
 
 
