@@ -1,4 +1,4 @@
-"""Loading the C/C++ target function that mutants will be generated for."""
+"""Loading the target function that mutants will be generated for."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .cpp import find_functions, function_at_line, function_by_name
+from .functions import find_functions, function_at_line, function_by_name
 from .profile import ProjectProfile, default_profile
 
 

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from .cpp import ExtractorConfig, function_at_line, function_by_name
+from .functions import ExtractorConfig, function_at_line, function_by_name
 from .profile import ProjectProfile, default_profile
 from .records import BugRecord, make_record_id
 
@@ -166,7 +166,7 @@ def extract_function_pairs(repo: Path, commit: CommitInfo, path: str,
         fo = function_at_line(old_src, max(os_, 1), extractor)
         fn = function_at_line(new_src, max(ns, 1), extractor)
         for side, f in ((0, fo), (1, fn)):
-            if f is not None:
+            if f is not None and not f.test:  # a fix's tests are not the fix
                 slot = found.setdefault(f.name, [None, None])
                 slot[side] = slot[side] or f
     pairs = []

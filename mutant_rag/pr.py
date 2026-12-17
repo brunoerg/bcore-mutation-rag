@@ -1,7 +1,7 @@
 """Incremental (PR / diff-based) mutation testing: find the functions a change touches.
 
 Given a base and a head revision, the diff `merge-base(base, head)..head` is mapped to the
-C/C++ functions it touches in the *head* version of each file. Each touched function becomes a
+functions it touches in the *head* version of each file. Each touched function becomes a
 mutation target, together with the set of file lines the change added or modified, so that
 generation can focus on (and post-processing can enforce) mutants on changed code.
 
@@ -17,7 +17,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .cpp import CppFunction, find_functions
+from .functions import SourceFunction, find_functions
 from .profile import ProjectProfile, default_profile
 from .target import Target
 
@@ -91,7 +91,7 @@ def parse_changed_lines(diff_text: str) -> dict[str, set[int]]:
 @dataclass
 class ChangedFunction:
     path: str  # repo-relative
-    function: CppFunction
+    function: SourceFunction
     changed_lines: list[int]  # file line numbers (head side) inside the function
     source: str  # full head-side file text
     subsystem: str = "other"
@@ -134,6 +134,8 @@ def changed_functions(rng: DiffRange, paths: list[str] | None = None,
         src = _git(rng.repo, "show", f"{rng.head_commit}:{path}")
         remaining = set(lines)
         for f in find_functions(src, profile.extractor):
+            if f.test and not include_tests:
+                continue  # inline test code (Rust #[cfg(test)]): its lines are reported unmapped
             inside = sorted(l for l in lines if f.start_line <= l <= f.end_line)
             if inside:
                 funcs.append(ChangedFunction(path, f, inside, src, profile.subsystem_for_path(path)))

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from .cpp import ExtractorConfig
+from .functions import BACKENDS, ExtractorConfig
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -75,7 +75,7 @@ class ProjectProfile:
     subsystem_dir_roots: tuple[str, ...] = ()
     subsystem_aliases: tuple[tuple[str, str], ...] = ()
 
-    # ---- C/C++ function extractor
+    # ---- function extractor: the C/C++ heuristic, or a tree-sitter grammar
     extractor: ExtractorConfig = field(default_factory=ExtractorConfig)
 
     # ---- mining: rules added to the built-in commit-message heuristics, and size limits
@@ -91,6 +91,9 @@ class ProjectProfile:
     do_not_mutate: str = ""
     # Calls whose statements only log; changes confined to them are rejected as `logging_only`.
     logging_call_pattern: str = r"(?<![\w.>:])(?:std::)?(?:printf|fprintf|puts)\s*\("
+    # Examples of realistic faults, as listed in the generation prompt's requirement 6.
+    fault_examples: str = ("boundary conditions, missing checks, wrong operator, wrong variable, "
+                           "missing lock, incorrect state update, integer overflow")
 
     # ---- test discovery
     test_path_pattern: str = r"(?:^|/)(?:tests?|fuzz)(?:/|$)|_tests?\.|test_[^/]+\.(?:cpp|cc|h|py)$"
@@ -131,10 +134,12 @@ class ProjectProfile:
     def subsystem_for_path(self, path: str) -> str:
         p = path.replace("\\", "/")
         # Absolute or foreign-rooted paths (/home/u/bitcoin/src/x.cpp): rebase onto the source root.
-        for root in self.source_roots:
-            if not p.startswith(root) and "/" + root in p:
-                p = root + p.split("/" + root, 1)[1]
-                break
+        # Longest roots first: /home/u/rust-bitcoin/units/src/x.rs is under units/src/, not src/.
+        if not p.startswith(self.source_roots):
+            for root in sorted(self.source_roots, key=len, reverse=True):
+                if "/" + root in p:
+                    p = root + p.split("/" + root, 1)[1]
+                    break
         for prefix, name in self.subsystem_rules:
             if p.startswith(prefix):
                 return name
@@ -194,7 +199,18 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
     kw["extractor"] = ExtractorConfig(
         annotation_macros=frozenset(ex.pop("annotation_macros", ())),
         body_macros=tuple(sorted((ex.pop("body_macros", None) or {}).items())),
+        backend=ex.pop("backend", "heuristic"),
+        grammar=ex.pop("grammar", ""),
     )
+    if kw["extractor"].backend not in BACKENDS:
+        raise ProfileError(f"unknown extractor backend {kw['extractor'].backend!r} in {source or 'profile'} "
+                           f"(one of: {', '.join(BACKENDS)})")
+    if kw["extractor"].backend == "tree-sitter":
+        from .treesitter import SPECS
+
+        if kw["extractor"].grammar not in SPECS:
+            raise ProfileError(f"tree-sitter grammar {kw['extractor'].grammar!r} in {source or 'profile'} has no "
+                               f"extractor (supported: {', '.join(sorted(SPECS))})")
     take("mining", "extra_rules", "extra_score_rules",
          lambda rs: tuple(ScoreRule(r["pattern"], float(r["weight"]), r["reason"]) for r in rs))
     take("mining", "max_files", "mining_max_files", int)
@@ -202,6 +218,7 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
     take("mining", "max_functions_per_commit", "mining_max_functions_per_commit", int)
     take("generation", "do_not_mutate", "do_not_mutate")
     take("generation", "logging_call_pattern", "logging_call_pattern")
+    take("generation", "fault_examples", "fault_examples")
     take("tests", "path_pattern", "test_path_pattern")
     take("tests", "extensions", "test_extensions", _tuple)
     take("tests", "kinds", "test_kinds", _tuple)

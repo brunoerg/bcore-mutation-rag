@@ -138,8 +138,7 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
         "5. Cite the historical bug IDs that inspired each mutant, copying each full ID exactly as written "
         "after `Historical bug ID:` (project:commit:path:function, not just the commit hash); explain the analogy in "
         "`explanation`.\n"
-        "6. Prefer realistic faults (boundary conditions, missing checks, wrong operator, wrong variable, "
-        "missing lock, incorrect state update, integer overflow) over arbitrary changes. Do not output "
+        f"6. Prefer realistic faults ({profile.fault_examples}) over arbitrary changes. Do not output "
         "duplicate mutants.\n"
         + req7,
         "# Historical bug fixes\n",
@@ -163,7 +162,8 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
             f"```diff\n{diff.rstrip()}\n```\n"
         )
     if test_context is not None:
-        parts.append(format_test_context_prompt(test_context, max_chars=MAX_TEST_CONTEXT_CHARS))
+        parts.append(format_test_context_prompt(test_context, max_chars=MAX_TEST_CONTEXT_CHARS,
+                                                fence=profile.code_fence))
     parts.append(
         f"# Target function\n\nFile: {target.repo_relpath} (subsystem: {target.subsystem})\n\n"
         f"```{profile.code_fence}\n{target.code}\n```\n"

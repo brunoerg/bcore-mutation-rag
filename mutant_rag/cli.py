@@ -850,7 +850,7 @@ def build_parser() -> argparse.ArgumentParser:
     ix.set_defaults(func=cmd_index)
 
     def target_args(sp):
-        sp.add_argument("--file", required=True, help="C/C++ file containing the target function")
+        sp.add_argument("--file", required=True, help="source file containing the target function")
         sp.add_argument("--function", help="function name inside --file")
         sp.add_argument("--line", type=int, help="any line inside the target function")
         sp.add_argument("--repo", help="repository the file belongs to (default: auto-detect)")
@@ -864,7 +864,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     dt = sub.add_parser("discover-tests", parents=[common],
                         help="find and summarize existing tests covering a target function")
-    dt.add_argument("--file", required=True, help="C/C++ file containing the target function")
+    dt.add_argument("--file", required=True, help="source file containing the target function")
     dt.add_argument("--function", help="function name inside --file")
     dt.add_argument("--line", type=int, help="any line inside the target function")
     dt.add_argument("--repo", help="repository the file belongs to (default: auto-detect)")

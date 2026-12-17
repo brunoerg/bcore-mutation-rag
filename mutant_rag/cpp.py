@@ -9,14 +9,16 @@ on historical file snapshots from `git show`. Project-specific macros (thread-sa
 annotations, `MAIN_FUNCTION`-style body macros) come from the project profile through
 `ExtractorConfig`.
 
-`scripts/check_cpp_extractor.py` measures it against libclang on a configured
+This is the `heuristic` backend of `functions.find_functions`; other languages use
+`treesitter.py`. `scripts/check_cpp_extractor.py` measures it against libclang on a configured
 Bitcoin Core build. Run it after changing this module.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+
+from .functions import ExtractorConfig, SourceFunction, _default_config
 
 _NON_FUNCTION_KEYWORDS = {
     "if", "for", "while", "switch", "catch", "do", "else", "try", "return",
@@ -35,33 +37,8 @@ _ACCESS_SPECIFIER = re.compile(r"(public|private|protected)\s*:")
 _IDENT = re.compile(r"[A-Za-z_~][A-Za-z0-9_]*$")
 
 
-@dataclass(frozen=True)
-class ExtractorConfig:
-    """Project-specific macros the extractor must recognize (see the project profile)."""
-    # Macros taking arguments that never name a function: attributes such as `GUARDED_BY(cs)`, or
-    # brace-bodied definition macros that generate data, such as `DEFINE_ERROR_T_MESSAGE_MAP(x) {...}`.
-    annotation_macros: frozenset[str] = field(default_factory=frozenset)
-    # Brace-bodied macros with no parameter list, mapped to the function they define:
-    # (("MAIN_FUNCTION", "main"),).
-    body_macros: tuple[tuple[str, str], ...] = ()
-
-
-def _default_config() -> ExtractorConfig:
-    from .profile import default_profile  # profile imports this module
-
-    return default_profile().extractor
-
-
-@dataclass(frozen=True)
-class CppFunction:
-    name: str  # possibly qualified, e.g. "CTxMemPool::check"
-    start: int  # char offset of the header start (inclusive)
-    end: int  # char offset just past the closing brace
-    start_line: int  # 1-based
-    end_line: int  # 1-based, inclusive
-
-    def text(self, source: str) -> str:
-        return source[self.start:self.end]
+# Kept here for callers that predate the language-neutral `functions` module.
+CppFunction = SourceFunction
 
 
 def strip_comments_and_strings(src: str) -> str:
@@ -297,12 +274,12 @@ def _trim_header_start(clean: str, hs: int, open_idx: int) -> int:
         hs = m.end()
 
 
-def find_functions(src: str, cfg: ExtractorConfig | None = None) -> list[CppFunction]:
+def find_functions(src: str, cfg: ExtractorConfig | None = None) -> list[SourceFunction]:
     """Return function definitions (outermost function-like blocks) in source order."""
     cfg = cfg if cfg is not None else _default_config()
     clean = strip_comments_and_strings(src)
     close_of = _match_braces(clean)
-    funcs: list[CppFunction] = []
+    funcs: list[SourceFunction] = []
     covered_until = -1
     for o in sorted(close_of):
         if o < covered_until:
@@ -320,19 +297,19 @@ def find_functions(src: str, cfg: ExtractorConfig | None = None) -> list[CppFunc
         hs = _trim_header_start(clean, hs, o)
         start_line = src.count("\n", 0, hs) + 1
         end_line = src.count("\n", 0, c) + 1
-        funcs.append(CppFunction(name, hs, c + 1, start_line, end_line))
+        funcs.append(SourceFunction(name, hs, c + 1, start_line, end_line))
         covered_until = c
     return funcs
 
 
-def function_at_line(src: str, line: int, cfg: ExtractorConfig | None = None) -> CppFunction | None:
+def function_at_line(src: str, line: int, cfg: ExtractorConfig | None = None) -> SourceFunction | None:
     for f in find_functions(src, cfg):
         if f.start_line <= line <= f.end_line:
             return f
     return None
 
 
-def function_by_name(src: str, name: str, cfg: ExtractorConfig | None = None) -> CppFunction | None:
+def function_by_name(src: str, name: str, cfg: ExtractorConfig | None = None) -> SourceFunction | None:
     """Match a full or unqualified name; the first definition wins."""
     funcs = find_functions(src, cfg)
     for f in funcs:

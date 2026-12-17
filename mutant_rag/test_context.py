@@ -1,4 +1,4 @@
-"""Discover and summarize existing tests covering a target C/C++ function.
+"""Discover and summarize existing tests covering a target function.
 
 Produces a compact `test_context.json` artifact that can optionally be passed to
 `mutant_rag generate --test-context ...` so the mutant generator avoids faults
@@ -546,7 +546,7 @@ def check_target_match(ctx: dict, target: Target) -> list[str]:
     return mismatches
 
 
-def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CHARS) -> str:
+def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CHARS, fence: str = "cpp") -> str:
     """Render a compact markdown section summarizing existing tests and coverage gaps."""
     lines: list[str] = [
         "# Existing test coverage (summary)",
@@ -584,7 +584,7 @@ def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CH
             if snip:
                 snip_lines = snip.splitlines()[:12]
                 indented = "\n".join("    " + sl for sl in snip_lines)
-                lines.append("  - Key excerpt:\n    ```cpp\n" + indented + "\n    ```")
+                lines.append(f"  - Key excerpt:\n    ```{fence}\n" + indented + "\n    ```")
         lines.append("")
 
     cov = ctx.get("line_coverage") or {}
