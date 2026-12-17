@@ -17,6 +17,7 @@ htmlcov/
 # Pipeline outputs (regenerable)
 runs/
 data/*index*/
+data/*/*index*/
 mutants.json
 patches/
 

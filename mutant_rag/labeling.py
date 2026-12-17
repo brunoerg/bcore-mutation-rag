@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, TextIO
 
 from .records import (CONFIRMED, LABELS, REJECTED, TRIAGE_BUG, TRIAGE_NOT_BUG, UNCERTAIN, UNREVIEWED, BugRecord,
-                      load_records, write_jsonl)
+                      find_by_id, load_records, write_jsonl)
 
 KEYS = {"y": CONFIRMED, "n": REJECTED, "u": UNCERTAIN}
 
@@ -23,7 +23,7 @@ def set_label(path: str | Path, record_id: str, label: str, notes: str = "", rev
     if label not in LABELS:
         raise ValueError(f"label must be one of {LABELS}")
     records = load_records(path)
-    matches = [r for r in records if r.id == record_id] or [r for r in records if r.id.startswith(record_id)]
+    matches = find_by_id(records, record_id)
     if not matches:
         raise KeyError(f"record {record_id!r} not found in {path}")
     if len(matches) > 1:

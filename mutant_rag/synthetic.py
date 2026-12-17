@@ -145,10 +145,10 @@ def synthetic_records() -> list[BugRecord]:
     for path, func, subject, buggy, fixed in _BUGS:
         sha = "5e5e" + hashlib.sha1(f"{path}:{func}".encode()).hexdigest()[4:]
         out.append(BugRecord(
-            id=make_record_id(sha, path, func), commit_sha=sha, parent_sha="",
+            id=make_record_id(profile.name, sha, path, func), commit_sha=sha, parent_sha="",
             file_path=path, function_name=func, commit_message=f"{subject}\n\nSYNTHETIC EXAMPLE - not a real commit.",
             buggy_code=buggy, fixed_code=fixed, diff=function_diff(buggy, fixed, path),
-            subsystem=profile.subsystem_for_path(path), label=CONFIRMED, reviewer="synthetic",
+            project=profile.name, subsystem=profile.subsystem_for_path(path), label=CONFIRMED, reviewer="synthetic",
             source="synthetic", tags=["synthetic"],
         ))
     return out

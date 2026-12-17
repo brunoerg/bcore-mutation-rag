@@ -197,6 +197,9 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
         raise ProfileError(f"unknown profile key(s) in {source or 'profile'}: {', '.join(sorted(leftovers))}")
     if not kw.get("name"):
         raise ProfileError(f"profile {source or ''} has no name")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", kw["name"]):
+        raise ProfileError(f"profile name {kw['name']!r} must be lower-case letters, digits, '.', '_' or '-' "
+                           "(it is used in record ids and data directory names)")
     for pat in [kw.get("logging_call_pattern"), kw.get("test_path_pattern"),
                 *kw.get("non_production_patterns", ()), *(p for _, p in kw.get("test_kinds", ())),
                 *(r.pattern for r in kw.get("extra_score_rules", ()))]:

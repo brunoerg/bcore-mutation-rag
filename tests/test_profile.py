@@ -3,9 +3,11 @@
 `fixtures/bitcoin_core_golden.json` was captured from the code *before* project profiles
 existed, when every Bitcoin Core assumption was hardcoded. The bitcoin-core profile must
 reproduce it exactly: same path classification, subsystems, mining scores, extracted
-functions, logging detection and prompts. The only intended difference is the test-discovery
-system prompts (TEST_CONTEXT_PROMPT_VERSION 2), which used to say "a C++ codebase (such as
-Bitcoin Core)" and now name the profile's project.
+functions, logging detection and prompts. Intended differences since then:
+  * the test-discovery system prompts (TEST_CONTEXT_PROMPT_VERSION 2) used to say "a C++
+    codebase (such as Bitcoin Core)" and now name the profile's project;
+  * record ids are namespaced by project (`bitcoin-core:sha:path:function`), which shows up in
+    the generation and triage prompts (PROMPT_VERSION 6).
 """
 
 import json

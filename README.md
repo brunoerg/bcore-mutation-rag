@@ -196,21 +196,28 @@ against a snapshot). Select another profile with `--project NAME|path.toml` on a
 takes `--runs-dir`:
 
 ```bash
-python -m mutant_rag mine --project ./secp256k1.toml --repo ~/src/secp256k1 --out data/secp/bugs.jsonl
+python -m mutant_rag mine  --project ./secp256k1.toml --repo ~/src/secp256k1   # -> data/secp256k1/bugs.jsonl
+python -m mutant_rag index --project ./secp256k1.toml                          # -> data/secp256k1/index
 ```
+
+Each project keeps its data under `data/<project>/`: `bugs.jsonl` is the default for `mine --out`
+and for `--dataset`, and `index/` is the default for `--index-dir`. Explicit paths always win.
+For `bitcoin-core`, the pre-profile layout (`data/bugs.jsonl`, `data/index`) is still used when
+only it exists, with a note asking you to move it.
 
 All fields except `name` are optional, and unknown keys are rejected. Runs record the profile's
 name, path and SHA-256 in `run.json`, and generation runs also record them in the mutants file.
 `validate` reuses the profile the mutants were generated with, so its `[validation]` defaults
 apply without repeating `--build-cmd`/`--test-cmd`.
 
-## Record format (`data/bugs.jsonl`)
+## Record format (`data/<project>/bugs.jsonl`)
 
 One JSON object per line, one per (commit, file, function):
 
 | field | meaning |
 |---|---|
-| `id` | `<sha[:12]>:<file>:<function>` |
+| `id` | `<project>:<sha[:12]>:<file>:<function>` |
+| `project` | name of the project profile the record was mined with |
 | `commit_sha`, `parent_sha`, `author_date` | provenance |
 | `file_path`, `function_name`, `subsystem` | location (subsystem derived from path) |
 | `commit_message` | full message |
@@ -224,9 +231,15 @@ One JSON object per line, one per (commit, file, function):
 You can also curate records by hand. Any JSONL file with these fields can be passed via
 `index --dataset` (repeatable).
 
+The project namespace keeps ids unique across repositories (a fork shares commits and paths with
+its upstream). Records written before profiles existed have no `project` field and ids without
+the namespace. They are read as `bitcoin-core` and get the `bitcoin-core:` prefix, and they're
+saved in the new format the next time the file is written. Everywhere a record id is accepted
+(`label --id`, the bug ids an LLM cites), the project prefix may be left out.
+
 ## Design notes
 
-**Index** (`data/index/`): `index.faiss` is an `IndexIDMap2(IndexFlatIP)` over L2-normalized
+**Index** (`data/<project>/index/`): `index.faiss` is an `IndexIDMap2(IndexFlatIP)` over L2-normalized
 vectors, so scores are cosine similarities. `metadata.jsonl` (records and content hashes) and
 `manifest.json` (embedder, dim, text-format version) are stored separately. Reloading never
 re-embeds. Incremental indexing re-embeds only records whose embedded content changed;
