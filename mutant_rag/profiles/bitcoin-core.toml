@@ -76,6 +76,10 @@ body_macros = { MAIN_FUNCTION = "main" }
 [mining]
 # Added to the built-in commit-message rules in mining.py (none needed for Bitcoin Core).
 extra_rules = []
+# A candidate fix touches at most this much production code.
+max_files = 3
+max_changed_lines = 60
+max_functions_per_commit = 3
 
 [generation]
 do_not_mutate = """

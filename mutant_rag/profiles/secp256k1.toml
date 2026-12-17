@@ -1,0 +1,128 @@
+# Project profile for libsecp256k1 (https://github.com/bitcoin-core/secp256k1).
+# See mutant_rag/profile.py for what each field does, and bitcoin-core.toml for a C++ example.
+#
+# Layout notes: the library is a single translation unit. src/secp256k1.c includes the
+# implementation headers (*_impl.h, src/modules/*/main_impl.h), so most production code lives in
+# headers. Tests are built the same way from src/tests.c and src/tests_exhaustive.c, which include
+# src/modules/*/tests_impl.h and tests_exhaustive_impl.h.
+
+name = "secp256k1"
+display_name = "libsecp256k1"
+language = "C"
+code_fence = "c"
+
+[sources]
+extensions = [".c", ".h"]
+roots = ["src/", "include/"]
+# Wycheproof test vectors are generated from upstream JSON.
+vendored = ["src/wycheproof/"]
+# Precomputed tables are generated data; the precompute programs only produce them. Older
+# names of these files, and the removed Java bindings, are listed so mining old history agrees.
+non_production = [
+    "src/precomputed_ecmult.c", "src/precomputed_ecmult_gen.c",
+    "src/precompute_ecmult.c", "src/precompute_ecmult_gen.c",
+    "src/ecmult_static_pre_g.h", "src/ecmult_gen_static_prec_table.h", "src/ecmult_static_context.h",
+    "src/gen_context.c", "src/gen_ecmult_static_pre_g.c", "src/gen_ecmult_gen_static_prec_table.c",
+    "src/ctime_tests.c", "src/valgrind_ctime_test.c",
+    "src/unit_test.c", "src/unit_test.h", "src/testrand", "src/testutil.h",
+    "src/java/",
+]
+non_production_patterns = [
+    '(^|/)tests?(_[a-z_]+)?\.(c|h)$',        # tests.c, tests_exhaustive.c, tests_impl.h, tests_common.h
+    '(^|/)bench(_[a-z_]+)?\.(c|h)$',         # bench.c, bench_internal.c, modules/*/bench_impl.h
+    '(^|/)vectors\.h$',                       # module test vectors (musig, ...)
+]
+
+[subsystems]
+default = "core"
+# Ordered: first matching prefix wins.
+rules = [
+    ["src/modules/ecdh/", "ecdh"],
+    ["src/modules/ellswift/", "ellswift"],
+    ["src/modules/extrakeys/", "extrakeys"],
+    ["src/modules/musig/", "musig"],
+    ["src/modules/recovery/", "recovery"],
+    ["src/modules/schnorrsig/", "schnorrsig"],
+    ["src/modules/silentpayments/", "silentpayments"],
+    ["src/modules/schnorr/", "schnorr"],        # removed pre-BIP340 module
+    ["src/modules/", "modules"],
+    ["src/field", "field"],
+    ["src/scalar", "scalar"],
+    ["src/group", "group"],
+    ["src/ecmult", "ecmult"],
+    ["src/ecdsa", "ecdsa"],
+    ["src/eckey", "eckey"],
+    ["src/hash", "hash"],
+    ["src/modinv", "modinv"],
+    ["src/int128", "int128"],
+    ["src/num", "num"],                         # removed bignum code
+    ["src/impl/field", "field"],                # pre-2014 layout: src/impl/<subsystem>.h
+    ["src/impl/group", "group"],
+    ["src/impl/ecmult", "ecmult"],
+    ["src/impl/ecdsa", "ecdsa"],
+    ["src/impl/num", "num"],
+    ["src/impl/util", "util"],
+    ["src/secp256k1.c", "api"],
+    ["include/", "api"],
+    ["src/util", "util"],
+    ["src/hsort", "util"],
+    ["src/scratch", "util"],
+    ["src/selftest", "util"],
+    ["src/assumptions", "util"],
+    ["src/checkmem", "util"],
+]
+
+[extractor]
+# Attribute-like macros taking arguments that can sit between a declarator and its body.
+annotation_macros = ["SECP256K1_ARG_NONNULL", "SECP256K1_WARN_UNUSED_RESULT", "SECP256K1_DEPRECATED"]
+body_macros = {}
+
+[mining]
+# secp256k1's commit-subject conventions, on top of the built-in rules in mining.py.
+extra_rules = [
+    { pattern = '^\s*(tests|configure|autotools|changelog|travis|gha|ci, gha|release[a-z -]*|sage|readme|examples|check-abi|contrib)\s*:', weight = -2.0, reason = "build/test/release prefix" },
+    { pattern = '^\s*optimi[sz]ation\s*:', weight = -1.0, reason = "optimization" },
+    # Weight 0: tagged for auditing, not boosted. Timing-only fixes give mutants that the functional
+    # tests cannot kill (only ctime_tests under valgrind/msan can), so they make poor examples.
+    { pattern = '\bconstant[- ]time\b|\bnon[- ]constant\b|\bside[- ]channel', weight = 0.0, reason = "constant time" },
+    { pattern = '\b(magnitude|normali[sz]ed?|carry|reduction)\b', weight = 0.5, reason = "arithmetic invariant" },
+]
+# One fix often lands in every field/scalar representation (10x26, 5x52, 4x64, 8x32, low) plus
+# the shared header, e.g. a cmov or constant-time fix. Each function still becomes its own record.
+max_files = 6
+max_changed_lines = 60
+max_functions_per_commit = 6
+
+[generation]
+do_not_mutate = """
+   Do NOT mutate VERIFY_CHECK(...) or VERIFY_BITS(...) statements, code inside `#ifdef VERIFY` blocks, \
+or `*_verify` helper functions. They only run in test builds and only assert invariants, so removing \
+or weakening them can never make a test fail. ARG_CHECK(...) and ARG_CHECK_VOID(...) are public API \
+argument checks and MAY be mutated. Do not change the declared magnitude/normalization bookkeeping \
+alone; mutate the arithmetic it describes. Do not produce mutants that only change timing (e.g. \
+replacing a constant-time conditional move with a branch that computes the same result): the \
+functional tests cannot observe them. A mutant must change a computed value or a return value.
+"""
+# The library itself never prints; only tests and benchmarks do.
+logging_call_pattern = '(?<![\w.>:])(?:printf|fprintf|puts)\s*\('
+
+[tests]
+path_pattern = '(^|/)(tests?(_[a-z_]+)?|ctime_tests|unit_test|testutil|testrand(_impl)?)\.(c|h)$'
+extensions = [".c", ".h"]
+# Exhaustive tests are unit tests over a small group; ctime tests are "other" (valgrind/msan).
+kinds = [
+    ["other", 'ctime_tests'],
+    ["unit", 'tests|unit_test|testrand|testutil'],
+]
+locations = [
+    "Unit tests in `src/tests.c` and the module tests in `src/modules/*/tests_impl.h` (`run_*` / `test_*` functions)",
+    "Exhaustive tests over a small-order group in `src/tests_exhaustive.c` and `src/modules/*/tests_exhaustive_impl.h`",
+    "Constant-time checks in `src/ctime_tests.c` (run under valgrind or MemorySanitizer) if the function handles secrets",
+]
+assertion_examples = "`CHECK(...)`, `CHECK_ILLEGAL(...)`, `secp256k1_*_eq`/`*_equal` comparisons, test-vector comparisons, etc."
+cmd_examples = "build/bin/tests -t=<module or test name>, build/bin/exhaustive_tests"
+
+[validation]
+# Recovery is off by default: without it its mutants would never be compiled and would survive.
+build_cmd = "cmake -B build -DSECP256K1_ENABLE_MODULE_RECOVERY=ON -DSECP256K1_BUILD_BENCHMARK=OFF && cmake --build build -j8"
+test_cmds = ["build/bin/tests -j=8", "build/bin/exhaustive_tests"]
