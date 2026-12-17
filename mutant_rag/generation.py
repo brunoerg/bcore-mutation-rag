@@ -15,13 +15,14 @@ import re
 from dataclasses import asdict, dataclass, field
 
 from .llm import CLIClient
-from .profile import ProjectProfile, default_profile
+from .profile import ProfileError, ProjectProfile, default_profile, load_profile
 from .records import local_id
 from .retrieval import RetrievedBug
 from .target import Target
 from .test_context import DEFAULT_MAX_PROMPT_CHARS, format_test_context_prompt
 
-PROMPT_VERSION = 6  # 5: optional changed-lines (PR/diff) section; 6: project-namespaced bug ids
+PROMPT_VERSION = 7  # 5: optional changed-lines (PR/diff) section; 6: project-namespaced bug ids;
+# 7: fixes retrieved from other projects are labeled as such (same-project prompts are unchanged)
 MAX_EXAMPLE_DIFF_CHARS = 3000
 MAX_TEST_CONTEXT_CHARS = DEFAULT_MAX_PROMPT_CHARS
 
@@ -99,6 +100,14 @@ def _changed_lines_section(target: Target, changed_lines: list[int], context_lin
     )
 
 
+def _display_name(project: str) -> str:
+    """A built-in profile's display name, else the project name as recorded."""
+    try:
+        return load_profile(project).display_name
+    except ProfileError:
+        return project
+
+
 def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, max_changed_lines: int,
                  test_context: dict | None = None, changed_lines: list[int] | None = None,
                  context_lines: int = 0, profile: ProjectProfile | None = None) -> str:
@@ -135,11 +144,20 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
         + req7,
         "# Historical bug fixes\n",
     ]
+    foreign = sorted({ex.record.project for ex in examples if ex.record.project != profile.name})
+    if foreign:
+        parts.append(
+            f"Some fixes below come from other codebases ({', '.join(_display_name(p) for p in foreign)}), "
+            f"not from {profile.display_name}. Their names, types, macros and APIs do not exist in the target: "
+            "carry over the fault pattern only, expressed with the target function's own code.\n"
+        )
     for ex in examples:
         r = ex.record
         diff = r.diff if len(r.diff) <= MAX_EXAMPLE_DIFF_CHARS else r.diff[:MAX_EXAMPLE_DIFF_CHARS] + "\n... (truncated)"
+        project = f"- project: {_display_name(r.project)} (another codebase)\n" if r.project != profile.name else ""
         parts.append(
             f"## Historical bug ID: {r.id}\n"
+            f"{project}"
             f"- commit: {r.commit_sha}\n- file: {r.file_path}\n- function: {r.function_name}\n"
             f"- subsystem: {r.subsystem}\n- commit message: {r.subject}\n\n"
             f"```diff\n{diff.rstrip()}\n```\n"

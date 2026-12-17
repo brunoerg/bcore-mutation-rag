@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from dataclasses import dataclass
 import subprocess
 import sys
 import time
@@ -20,6 +21,12 @@ LEGACY_DATASET = "data/bugs.jsonl"  # layout before project profiles (Bitcoin Co
 LEGACY_INDEX = "data/index"
 DATASET_HELP = "JSONL dataset (default data/<project>/bugs.jsonl)"
 INDEX_HELP = "index directory (default data/<project>/index)"
+SEARCH_INDEX_HELP = ("index directory to retrieve from (repeatable; default: data/<project>/index of each "
+                     "--from-project)")
+FROM_PROJECT_HELP = ("retrieve historical fixes from this project (repeatable; 'all' for every project with an "
+                     "index under data/; default: the target's own project)")
+MIX_HELP = ("how to rank fixes from several projects: balanced (default) alternates between each project's own "
+            "ranking, target project first; score merges them by similarity, which favors the target's project")
 DEFAULT_RUNS = "runs"
 
 
@@ -47,7 +54,7 @@ def default_index(project: str) -> str:
 def _fill_default_paths(args: argparse.Namespace) -> None:
     """Dataset/index arguments left unset default to the selected project's data directory."""
     needs = ((args.command == "mine" and args.out is None) or getattr(args, "dataset", "") is None
-             or getattr(args, "index_dir", "") is None)
+             or (args.command == "index" and args.index_dir is None))
     if not needs:
         return
     project = _profile(args).name
@@ -55,8 +62,83 @@ def _fill_default_paths(args: argparse.Namespace) -> None:
         args.out = default_dataset(project)
     if getattr(args, "dataset", "") is None:
         args.dataset = [default_dataset(project)] if args.command == "index" else default_dataset(project)
-    if getattr(args, "index_dir", "") is None:
+    if getattr(args, "index_dir", "") is None and args.command == "index":
         args.index_dir = default_index(project)
+
+
+def indexed_projects() -> list[str]:
+    """Projects with an index under data/ (the legacy data/index counts as Bitcoin Core's)."""
+    found = {d.parent.name for d in Path(DATA_DIR).glob("*/index") if (d / "manifest.json").is_file()}
+    if (Path(LEGACY_INDEX) / "manifest.json").is_file():
+        found.add(LEGACY_PROJECT)
+    return sorted(found)
+
+
+@dataclass
+class RetrievalSetup:
+    retriever: object  # MultiRetriever
+    embedder: object
+    indexes: list  # [(index_dir, BugIndex)]
+    projects: tuple[str, ...]  # retrieval is restricted to these; empty: any
+    balance: tuple[str, ...] = ()  # projects whose rankings are interleaved, target first (see MultiRetriever)
+
+    def search(self, query, top_k, flt):
+        return self.retriever.search(query, top_k, flt, self.balance)
+
+    def provenance(self) -> dict:
+        """Where retrieval looked. One index keeps the original `index_dir`/`index_manifest` keys."""
+        if len(self.indexes) == 1:
+            d, idx = self.indexes[0]
+            out = {"index_dir": str(Path(d).resolve()), "index_manifest": idx.manifest()}
+        else:
+            out = {"indexes": [{"index_dir": str(Path(d).resolve()), "index_manifest": idx.manifest()}
+                               for d, idx in self.indexes]}
+        if self.balance:
+            out["balance"] = list(self.balance)
+        return out
+
+
+def _retrieval_setup(args, profile: ProjectProfile) -> RetrievalSetup:
+    """Load the indexes to search: --index-dir if given, else each --from-project's default index."""
+    from .embedding import make_embedder
+    from .index import BugIndex, IndexMismatchError
+    from .retrieval import MultiRetriever, Retriever
+
+    wanted = list(dict.fromkeys(args.from_project or [profile.name]))
+    if "all" in wanted:
+        if len(wanted) > 1:
+            raise SystemExit("error: --from-project all cannot be combined with project names")
+        wanted = indexed_projects()
+        if not wanted and not args.index_dir:
+            raise SystemExit(f"error: no index under {DATA_DIR}/; build one with `index --project NAME`")
+        projects: tuple[str, ...] = ()
+    else:
+        projects = tuple(wanted)
+    dirs = list(dict.fromkeys(args.index_dir or [default_index(p) for p in wanted]))
+    for d in dirs:
+        if not Path(d).is_dir():
+            hint = ""
+            if not args.index_dir:
+                p = next(p for p in wanted if default_index(p) == d)
+                hint = f"; build it with `python -m mutant_rag index --project {p}`"
+            raise SystemExit(f"error: no index at {d}{hint}")
+    indexes = [(d, BugIndex.load(d)) for d in dirs]
+    if projects:
+        have = {p for _, idx in indexes for p in idx.manifest().get("projects", {})}
+        missing = [p for p in projects if have and p not in have]
+        if missing:
+            _eprint(f"warning: no indexed records from {', '.join(missing)} in {', '.join(dirs)}")
+    embedder = make_embedder(args.embedder or indexes[0][1].embedder_name)
+    try:
+        retriever = MultiRetriever([Retriever(idx, embedder) for _, idx in indexes])
+    except (ValueError, IndexMismatchError) as e:
+        raise SystemExit(f"error: {e}")
+    balance: tuple[str, ...] = ()
+    if args.mix == "balanced":
+        selected = list(projects) or sorted({p for _, idx in indexes for p in idx.manifest().get("projects", {})})
+        if len(selected) > 1:
+            balance = tuple(sorted(selected, key=lambda p: p != profile.name))  # target's project first
+    return RetrievalSetup(retriever, embedder, indexes, projects, balance)
 
 
 def _profile(args: argparse.Namespace) -> ProjectProfile:
@@ -379,24 +461,22 @@ def cmd_discover_tests(args) -> int:
 
 
 def _retrieve(args, rec: prov.RunRecorder, profile: ProjectProfile):
-    from .embedding import make_embedder
-    from .index import BugIndex
-    from .retrieval import Query, RetrievalFilter, Retriever
+    from .retrieval import Query, RetrievalFilter
     from .target import load_target
 
     target = load_target(args.file, args.function, args.line, args.repo, profile=profile)
-    idx = BugIndex.load(args.index_dir)
-    embedder = make_embedder(args.embedder or idx.embedder_name)
-    retriever = Retriever(idx, embedder)
-    flt = RetrievalFilter(subsystems=args.subsystem or (), exclude_commits=args.exclude_commit or ())
+    rs = _retrieval_setup(args, profile)
+    embedder = rs.embedder
+    flt = RetrievalFilter(subsystems=args.subsystem or (), exclude_commits=args.exclude_commit or (),
+                          projects=rs.projects)
     # With --line, a target too long to embed whole is embedded around that line.
     focus_line = args.line - target.start_line if args.line else None
-    results = retriever.search(Query(target.code, target.function_name, target.subsystem, focus_line),
+    results = rs.search(Query(target.code, target.function_name, target.subsystem, focus_line),
                                args.top_k, flt)
     tdict = _target_metadata(target)
     rec.save_json("target.json", tdict)
     rec.save_json("retrieval.json", {
-        "index_dir": str(Path(args.index_dir).resolve()), "index_manifest": idx.manifest(),
+        **rs.provenance(),
         "embedder": embedder.name, "top_k": args.top_k, "filter": flt.to_dict(),
         "results": [r.to_dict() for r in results],
     })
@@ -524,12 +604,10 @@ def _safe_name(s: str) -> str:
 
 
 def cmd_pr(args) -> int:
-    from .embedding import make_embedder
     from .generation import MUTANT_SCHEMA, PROMPT_VERSION, build_prompt, generate, system_prompt
     from .llm import LLMError, make_client
-    from .index import BugIndex
     from .pr import changed_functions, resolve_range
-    from .retrieval import Query, RetrievalFilter, Retriever
+    from .retrieval import Query, RetrievalFilter
 
     profile = _profile(args)
     rec = _start_run(args, "pr", profile)
@@ -553,12 +631,12 @@ def cmd_pr(args) -> int:
         print("nothing to mutate")
         return 0
 
-    idx = BugIndex.load(args.index_dir)
-    embedder = make_embedder(args.embedder or idx.embedder_name)
-    retriever = Retriever(idx, embedder)
+    rs = _retrieval_setup(args, profile)
+    embedder = rs.embedder
     # The change under test must never be its own inspiration.
     flt = RetrievalFilter(subsystems=args.subsystem or (),
-                          exclude_commits=tuple(args.exclude_commit or ()) + tuple(rng.commits))
+                          exclude_commits=tuple(args.exclude_commit or ()) + tuple(rng.commits),
+                          projects=rs.projects)
     cfg = _llm_config(args)
     client = make_client(cfg)
     gen_meta = {"prompt_version": PROMPT_VERSION, "n_mutants_per_function": args.n_mutants,
@@ -567,7 +645,7 @@ def cmd_pr(args) -> int:
                 "llm_cli_version": None if args.dry_run else client.version(),
                 "system_prompt": system_prompt(profile), "json_schema": MUTANT_SCHEMA, "seed": args.seed,
                 "project": profile.provenance(),
-                "index_dir": str(Path(args.index_dir).resolve()), "index_manifest": idx.manifest(),
+                **rs.provenance(),
                 "embedder": embedder.name, "top_k": args.top_k, "filter": flt.to_dict()}
     rec.save_json("generation_meta.json", gen_meta)
 
@@ -576,7 +654,7 @@ def cmd_pr(args) -> int:
         target = cf.target(rng.repo)
         sub = f"functions/{i:03d}_{_safe_name(cf.path)}_{_safe_name(target.function_name)}"
         (rec.dir / sub).mkdir(parents=True)
-        results = retriever.search(Query(target.code, target.function_name, target.subsystem), args.top_k, flt)
+        results = rs.search(Query(target.code, target.function_name, target.subsystem), args.top_k, flt)
         tdict = dict(target.to_dict(), base_commit=rng.head_commit, changed_lines=cf.changed_lines)
         entry = {"index": i, "target": tdict, "retrieval": [r.to_dict() for r in results],
                  "mutant_ids": [], "error": None, "run_subdir": sub}
@@ -779,7 +857,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--top-k", type=int, default=5)
         sp.add_argument("--subsystem", action="append", help="only retrieve bugs from these subsystems")
         sp.add_argument("--exclude-commit", action="append", help="exclude bugs from this commit (prefix)")
-        sp.add_argument("--index-dir", help=INDEX_HELP)
+        sp.add_argument("--from-project", action="append", metavar="NAME", help=FROM_PROJECT_HELP)
+        sp.add_argument("--mix", choices=["balanced", "score"], default="balanced", help=MIX_HELP)
+        sp.add_argument("--index-dir", action="append", help=SEARCH_INDEX_HELP)
         sp.add_argument("--embedder", help="override the embedder recorded in the index manifest")
 
     dt = sub.add_parser("discover-tests", parents=[common],
@@ -830,7 +910,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--subsystem", action="append", help="only retrieve bugs from these subsystems")
     pr.add_argument("--exclude-commit", action="append",
                     help="exclude bugs from this commit (prefix); the PR's own commits are always excluded")
-    pr.add_argument("--index-dir", help=INDEX_HELP)
+    pr.add_argument("--from-project", action="append", metavar="NAME", help=FROM_PROJECT_HELP)
+    pr.add_argument("--mix", choices=["balanced", "score"], default="balanced", help=MIX_HELP)
+    pr.add_argument("--index-dir", action="append", help=SEARCH_INDEX_HELP)
     pr.add_argument("--embedder", help="override the embedder recorded in the index manifest")
     pr.add_argument("--n-mutants", type=int, default=3, help="mutants requested per changed function")
     pr.add_argument("--max-changed-lines", type=int, default=3)

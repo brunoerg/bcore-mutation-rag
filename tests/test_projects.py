@@ -144,8 +144,8 @@ def test_default_paths_are_per_project(tmp_path, monkeypatch):
     assert parse(["triage"]).dataset == "data/bitcoin-core/bugs.jsonl"
     a = parse(["index", "--project", str(prof)])
     assert a.dataset == ["data/secp256k1/bugs.jsonl"] and a.index_dir == "data/secp256k1/index"
-    assert parse(["search", "--file", "x.cpp"]).index_dir == "data/bitcoin-core/index"
-    assert parse(["pr", "--repo", ".", "--base", "main", "--project", str(prof)]).index_dir == "data/secp256k1/index"
+    # Retrieval commands resolve their indexes from --from-project when they run (see test_cross_project.py).
+    assert parse(["search", "--file", "x.cpp"]).index_dir is None
     # Explicit paths always win.
     assert parse(["index", "--dataset", "d.jsonl", "--index-dir", "ix"]).index_dir == "ix"
 
