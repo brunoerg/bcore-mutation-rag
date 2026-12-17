@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from .cpp import ExtractorConfig, function_at_line, function_by_name
+from .functions import ExtractorConfig, find_functions
 from .profile import ProjectProfile, default_profile
 from .records import BugRecord, make_record_id
 
@@ -158,21 +158,30 @@ def extract_function_pairs(repo: Path, commit: CommitInfo, path: str,
     if not old_src or not new_src:
         return []  # file added or deleted: no buggy/fixed pair
     diff = _git(repo, "diff", "-U0", "--no-color", parent, commit.sha, "--", path)
+    old_funcs = find_functions(old_src, extractor)
+    new_funcs = find_functions(new_src, extractor)
+
+    def at_line(funcs, line: int):
+        return next((f for f in funcs if f.start_line <= line <= f.end_line), None)
+
+    def by_exact_name(funcs, name: str):
+        return next((f for f in funcs if f.name == name and not f.test), None)
+
     # name -> [old function, new function]; positions from the hunks are preferred
     # over name lookup so that overloads are paired correctly.
     found: dict[str, list] = {}
     for os_, _ol, ns, _nl in changed_ranges(diff):
         # For pure insertions/deletions git reports the line *before* the change.
-        fo = function_at_line(old_src, max(os_, 1), extractor)
-        fn = function_at_line(new_src, max(ns, 1), extractor)
+        fo = at_line(old_funcs, max(os_, 1))
+        fn = at_line(new_funcs, max(ns, 1))
         for side, f in ((0, fo), (1, fn)):
-            if f is not None:
+            if f is not None and not f.test:  # a fix's tests are not the fix
                 slot = found.setdefault(f.name, [None, None])
                 slot[side] = slot[side] or f
     pairs = []
     for name, (fo, fn) in found.items():
-        fo = fo or function_by_name(old_src, name, extractor)
-        fn = fn or function_by_name(new_src, name, extractor)
+        fo = fo or by_exact_name(old_funcs, name)
+        fn = fn or by_exact_name(new_funcs, name)
         if fo is None or fn is None:
             continue  # function added or removed by the commit
         buggy, fixed = fo.text(old_src), fn.text(new_src)

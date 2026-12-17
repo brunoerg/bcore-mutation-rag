@@ -138,8 +138,7 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
         "5. Cite the historical bug IDs that inspired each mutant, copying each full ID exactly as written "
         "after `Historical bug ID:` (project:commit:path:function, not just the commit hash); explain the analogy in "
         "`explanation`.\n"
-        "6. Prefer realistic faults (boundary conditions, missing checks, wrong operator, wrong variable, "
-        "missing lock, incorrect state update, integer overflow) over arbitrary changes. Do not output "
+        f"6. Prefer realistic faults ({profile.fault_examples}) over arbitrary changes. Do not output "
         "duplicate mutants.\n"
         + req7,
         "# Historical bug fixes\n",
@@ -163,7 +162,8 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
             f"```diff\n{diff.rstrip()}\n```\n"
         )
     if test_context is not None:
-        parts.append(format_test_context_prompt(test_context, max_chars=MAX_TEST_CONTEXT_CHARS))
+        parts.append(format_test_context_prompt(test_context, max_chars=MAX_TEST_CONTEXT_CHARS,
+                                                fence=profile.code_fence))
     parts.append(
         f"# Target function\n\nFile: {target.repo_relpath} (subsystem: {target.subsystem})\n\n"
         f"```{profile.code_fence}\n{target.code}\n```\n"
@@ -281,7 +281,9 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
     With `changed_lines` (file line numbers), a mutant whose replaced region is farther than
     `context_lines` from every changed line is rejected as `outside_pr_diff`.
     """
-    log_pattern = (profile or default_profile()).logging_call_pattern
+    profile = profile or default_profile()
+    log_pattern = profile.logging_call_pattern
+    hash_comments = profile.code_fence == "elixir"
     allowed = set(changed_lines or ())
     known = {ex.record.id: ex.record.commit_sha for ex in examples}
     seen_patches: set[str] = set()
@@ -312,9 +314,12 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
             m.patch = make_unified_diff(target.file_text, new_file, target.repo_relpath)
             if not m.patch or new_func == func:
                 m.status, m.reject_reason = "rejected", "no_change"
-            elif _normalize_ws(new_func) == _normalize_ws(func):
+            elif _normalize_ws(new_func, hash_comments=hash_comments) == _normalize_ws(func, hash_comments=hash_comments):
                 m.status, m.reject_reason = "rejected", "whitespace_only"
-            elif _normalize_ws(strip_logging(new_func, log_pattern)) == _normalize_ws(strip_logging(func, log_pattern)):
+            elif (_normalize_ws(strip_logging(new_func, log_pattern, hash_comments=hash_comments),
+                                hash_comments=hash_comments)
+                  == _normalize_ws(strip_logging(func, log_pattern, hash_comments=hash_comments),
+                                   hash_comments=hash_comments)):
                 m.status, m.reject_reason = "rejected", "logging_only"
             elif m.changed_lines > max_changed_lines:
                 m.status, m.reject_reason = "rejected", f"not_localized ({m.changed_lines} lines changed)"
@@ -345,14 +350,39 @@ _STREAM_RE = re.compile(r"\bstd::(?:cout|cerr|clog)\b")
 
 def _skip_literal(s: str, i: int) -> int:
     """i points at a quote; return the index just past the closing quote."""
-    q, i = s[i], i + 1
+    start, q, i = i, s[i], i + 1
     while i < len(s) and s[i] != q:
+        if q == "'" and s[i] == "\n":  # Rust lifetime ('a) or unmatched single quote, not a char literal
+            return start + 1
         i += 2 if s[i] == "\\" else 1
+    if i >= len(s):
+        return start + 1 if q == "'" else len(s)
     return i + 1
 
 
+def _strip_comments(code: str, hash_comments: bool = False) -> str:
+    if not hash_comments:
+        return _COMMENT_RE.sub("", code)
+    out, i = [], 0
+    while i < len(code):
+        c = code[i]
+        if c == '"':
+            j = _skip_literal(code, i)
+            out.append(code[i:j])
+            i = j
+        elif c == "#":
+            j = code.find("\n", i)
+            if j == -1:
+                break
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _statement_end(s: str, i: int, paren_depth: int) -> int:
-    """Scan from i to the end of the statement (the ';' after parens close), skipping literals."""
+    """Scan from i to the end of a ';'-terminated statement (e.g. `std::cout << ...;`), skipping literals."""
     depth = paren_depth
     while i < len(s):
         c = s[i]
@@ -371,25 +401,74 @@ def _statement_end(s: str, i: int, paren_depth: int) -> int:
     return i
 
 
-def strip_logging(code: str, log_call_pattern: str | None = None) -> str:
+def _call_end(s: str, i: int, consumed_open_paren: bool) -> int:
+    """Scan from the end of a logging call match to the end of that call (and optional trailing ';')."""
+    if not consumed_open_paren:
+        j = i
+        while j < len(s) and s[j] in " \t":
+            j += 1
+        if j < len(s) and s[j] == "(":
+            i = j + 1
+            consumed_open_paren = True
+    if consumed_open_paren:
+        depth = 1
+        while i < len(s) and depth > 0:
+            c = s[i]
+            if c in "\"'":
+                i = _skip_literal(s, i)
+                continue
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            i += 1
+        j = i
+        while j < len(s) and s[j] in " \t":
+            j += 1
+        return j + 1 if j < len(s) and s[j] == ";" else i
+    # Parens-free call (e.g. Elixir `Logger.info "msg"`): consume until end of line at bracket depth 0.
+    depth = 0
+    while i < len(s):
+        c = s[i]
+        if c in "\"'":
+            i = _skip_literal(s, i)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif c == "\n" and depth == 0:
+            return i
+        i += 1
+    return i
+
+
+def strip_logging(code: str, log_call_pattern: str | None = None, *, hash_comments: bool = False) -> str:
     """Remove logging/printing statements so changes confined to them compare equal."""
-    log_call_re = re.compile(log_call_pattern if log_call_pattern is not None
-                             else default_profile().logging_call_pattern)
-    code = _COMMENT_RE.sub("", code)
+    pat = log_call_pattern if log_call_pattern is not None else default_profile().logging_call_pattern
+    log_call_re = re.compile(pat) if pat else None
+    code = _strip_comments(code, hash_comments=hash_comments)
     out, i = [], 0
     while True:
-        m1, m2 = log_call_re.search(code, i), _STREAM_RE.search(code, i)
+        m1 = log_call_re.search(code, i) if log_call_re is not None else None
+        m2 = _STREAM_RE.search(code, i)
         m = min((x for x in (m1, m2) if x), key=lambda x: x.start(), default=None)
         if m is None:
             out.append(code[i:])
             return "".join(out)
         out.append(code[i:m.start()])
-        i = _statement_end(code, m.end(), 1 if m.re is log_call_re else 0)
+        if m.re is log_call_re:
+            end = _call_end(code, m.end(), m.group(0).endswith("("))
+            i = max(end, m.start() + 1)  # guard against zero-width patterns
+        else:
+            i = _statement_end(code, m.end(), 0)
 
 
-def _normalize_ws(s: str) -> str:
+def _normalize_ws(s: str, *, hash_comments: bool = False) -> str:
     # Remove comments and collapse whitespace: catches comment/whitespace-only "mutants".
-    s = _COMMENT_RE.sub("", s)
+    s = _strip_comments(s, hash_comments=hash_comments)
     return re.sub(r"\s+", "", s)
 
 

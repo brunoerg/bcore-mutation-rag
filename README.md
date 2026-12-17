@@ -1,7 +1,7 @@
 # mutant_rag — historical-bug-based mutation testing for Bitcoin Core
 
-Given a C++ function from Bitcoin Core (or from another C/C++ project, see
-[Project profiles](#project-profiles)), `mutant_rag` retrieves similar
+Given a C++ function from Bitcoin Core (or a function from another project in C, C++, Rust or
+Elixir, see [Project profiles](#project-profiles)), `mutant_rag` retrieves similar
 **historical bug fixes** from the project's git history. It then asks an LLM (through the
 Claude Code, Codex or opencode CLI) to generate **realistic mutants** that re-introduce analogous faults. Each mutant
 is a unified diff with an explanation and the historical commits that inspired it.
@@ -21,8 +21,11 @@ target.cpp ───────────────────────
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e '.[test]'      # sentence-transformers, faiss-cpu, numpy, pytest
+.venv/bin/pip install -e '.[test]'      # sentence-transformers, faiss-cpu, numpy, pytest, tree-sitter grammars
 ```
+
+Projects in Rust or Elixir need their tree-sitter grammar: `pip install -e '.[rust]'` or
+`'.[elixir]'` (the `test` extra includes both).
 
 You also need one agent CLI installed and logged in. Pick it with `--backend` on `triage` and
 `generate`:
@@ -183,7 +186,8 @@ Everything specific to one codebase lives in a **project profile**, a TOML file 
 
 * source layout: file extensions, source roots, vendored subtrees, and test/bench paths
 * the path → subsystem map
-* macros the function extractor has to know (thread-safety annotations, `MAIN_FUNCTION`)
+* how to find functions: the built-in C/C++ extractor and the macros it has to know
+  (thread-safety annotations, `MAIN_FUNCTION`), or a tree-sitter grammar for other languages
 * extra commit-message scoring rules for mining
 * prompt wording (project name, language, code fence) and code that must not be mutated
   (logging)
@@ -196,6 +200,8 @@ Built-in profiles:
 |---|---|---|
 | [`bitcoin-core`](mutant_rag/profiles/bitcoin-core.toml) (default) | bitcoin/bitcoin | reproduces the tool's earlier hardcoded behavior exactly (`tests/test_profile.py` checks this against a snapshot) |
 | [`secp256k1`](mutant_rag/profiles/secp256k1.toml) | bitcoin-core/secp256k1 | C; production code is mostly `*_impl.h` headers; `VERIFY_CHECK` and timing-only changes are not mutated; validation enables the recovery module, which is off by default |
+| [`rust-bitcoin`](mutant_rag/profiles/rust-bitcoin.toml) | rust-bitcoin/rust-bitcoin | Rust (tree-sitter); a Cargo workspace whose crates were split out of one `src/` over the history; inline `#[cfg(test)]` modules and Kani proofs are test code; validation runs `cargo test --workspace` |
+| [`exnode`](mutant_rag/profiles/exnode.toml) | brunoerg/exnode | Elixir (tree-sitter); the clauses of a function (`name/arity`) are one definition; Conventional Commits `fix(scope):` subjects count as fixes; the C NIFs in `native/` are not covered |
 | [`libbitcoin-system`](mutant_rag/profiles/libbitcoin-system.toml) | libbitcoin/libbitcoin-system | C++20; templates live in `include/bitcoin/system/impl/**/*.ipp` (`TEMPLATE`/`CLASS` macros); subsystems come from the directory, merging names the layout used over the years; `BC_ASSERT` is not mutated; vendored libqrencode is excluded |
 
 Select a profile with `--project NAME|path.toml` on any command that takes `--runs-dir`, plus
@@ -215,6 +221,53 @@ All fields except `name` are optional, and unknown keys are rejected. Runs recor
 name, path and SHA-256 in `run.json`, and generation runs also record them in the mutants file.
 `validate` reuses the profile the mutants were generated with, so its `[validation]` defaults
 apply without repeating `--build-cmd`/`--test-cmd`.
+
+### Languages other than C/C++
+
+The function extractor has two backends. C and C++ use the built-in heuristic (`cpp.py`). It
+needs no build, so it also works on old file snapshots. Other languages use a
+[tree-sitter](https://tree-sitter.github.io/) grammar, chosen in the profile:
+
+```toml
+language = "Rust"        # as written in prompts
+code_fence = "rust"
+
+[extractor]
+backend = "tree-sitter"
+grammar = "rust"         # the Python package tree_sitter_rust (pip install tree-sitter-rust)
+
+[generation]
+fault_examples = "off-by-one, unchecked arithmetic, wrong byte order, ..."   # prompt requirement 6
+```
+
+Each grammar also needs a spec in `mutant_rag/treesitter.py` saying which syntax nodes are function
+definitions and how to name them. Rust and Elixir have one:
+
+* **Rust:** methods are named after their `impl` type (`Weight::to_kwu_ceil`), and methods of
+  trait impls use Rust's path syntax (`<Bar as fmt::Display>::fmt`), so `impl From<u8>` and
+  `impl From<u16>` don't collide. Functions inside brace-bodied macro calls (rust-bitcoin's
+  `define_extension_trait! { ... }`) are found by parsing the macro body as Rust.
+  `macro_rules!` templates are not definitions. Functions under `#[test]`, `#[cfg(test)]` or
+  Kani proofs are marked as test code: they are never mined, and `pr` mutates them only with
+  `--include-tests`.
+* **Elixir:** `def`/`defp`/`defmacro` clauses of one name and arity form a single function,
+  `Module.name/arity`, including clauses generated by a module-level `for`. `--function` accepts
+  `Exnode.P2P.Peer.init/1`, `init/1` or `init`.
+
+`scripts/check_treesitter_extractor.py` checks an extractor on a checkout. It reports files the
+grammar can't parse, and definition lines (`fn`, `def`, ...) that no extracted function covers:
+
+```bash
+python scripts/check_treesitter_extractor.py --repo ~/src/rust-bitcoin --project rust-bitcoin
+```
+
+On rust-bitcoin (Feb 2026 master) all 4,488 definitions with a body are covered. 124 more have no
+body and 212 are in `macro_rules!` templates. One file needs tree-sitter's error recovery: the
+grammar doesn't accept `where (): Trait` bounds. On exnode (Dec 2026 master) all 3,829 are covered,
+with no parse errors.
+
+Validation runs the profile's build and test commands unchanged. Mutants that don't compile come
+back as `compile_failed`, as for C++.
 
 ### Retrieving fixes from other projects
 
@@ -440,7 +493,9 @@ compiles and runs a test in temporary worktrees and expects one `killed` and one
 mutant_rag/
   records.py     BugRecord schema, JSONL I/O, label constants
   profile.py     project profiles (profiles/*.toml): everything specific to one codebase
-  cpp.py         C/C++ function extraction (project macros come from the profile)
+  functions.py   function extraction entry point: picks the profile's extractor backend
+  cpp.py         C/C++ function extraction heuristic (project macros come from the profile)
+  treesitter.py  tree-sitter extraction for other languages (Rust, Elixir specs)
   mining.py      git mining + candidate heuristics
   triage.py      LLM-assisted pre-classification of candidates
   labeling.py    interactive / scripted manual validation, review queues, agreement stats
@@ -461,7 +516,8 @@ mutant_rag/
   synthetic.py   synthetic dataset (tests/demos)
   cli.py         argparse CLI
 tests/           unit + end-to-end tests
-scripts/         dev tools (check_cpp_extractor.py: compare cpp.py against libclang)
+scripts/         dev tools (check_cpp_extractor.py: compare cpp.py against libclang;
+                 check_treesitter_extractor.py: coverage of a tree-sitter extractor)
 examples/        synthetic dataset and demo target
 ```
 

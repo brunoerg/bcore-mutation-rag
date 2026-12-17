@@ -1,4 +1,4 @@
-"""Discover and summarize existing tests covering a target C/C++ function.
+"""Discover and summarize existing tests covering a target function.
 
 Produces a compact `test_context.json` artifact that can optionally be passed to
 `mutant_rag generate --test-context ...` so the mutant generator avoids faults
@@ -27,6 +27,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .functions import find_functions, short_name
 from .llm import CLIClient
 from .profile import ProjectProfile, default_profile
 from .target import Target
@@ -182,7 +183,9 @@ def empty_line_coverage() -> dict:
 
 # ---- Static test gathering --------------------------------------------------
 
-_FUNC_DEF_RE = re.compile(r"\b([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)\s*\(")
+def _symbol_name(function_name: str) -> str:
+    """Plain identifier for grepping call sites (`Ex.Peer.handle/2` -> `handle`, `A::b` -> `b`)."""
+    return re.sub(r"/\d+$", "", short_name(function_name))
 
 
 def _classify_test_kind(relpath: str, profile: ProjectProfile | None = None) -> str:
@@ -212,7 +215,7 @@ def _grep_files(repo: Path, relpaths: list[str], symbol: str) -> dict[str, list[
     """Return {relpath: [1-based line numbers]} where `symbol` occurs as a word."""
     if not symbol or not relpaths:
         return {}
-    pat = re.compile(rf"\b{re.escape(symbol)}\b")
+    pat = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
     hits: dict[str, list[int]] = {}
     for rel in relpaths:
         fp = repo / rel
@@ -231,33 +234,30 @@ def _grep_files(repo: Path, relpaths: list[str], symbol: str) -> dict[str, list[
 
 
 def _find_direct_callers(repo: Path, prod_files: list[str], target: Target, symbol: str,
-                         max_callers: int = 8) -> list[str]:
-    """Heuristically find a few enclosing function names in production code that call `symbol`."""
+                         max_callers: int = 8, profile: ProjectProfile | None = None) -> list[str]:
+    """Find a few enclosing function names in production code that call `symbol`."""
+    profile = profile or default_profile()
     call_hits = _grep_files(repo, prod_files, symbol)
     callers: list[str] = []
     seen = {symbol, target.function_name}
     for rel, lines in call_hits.items():
         try:
-            file_lines = (repo / rel).read_text(encoding="utf-8", errors="replace").splitlines()
+            text = (repo / rel).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        funcs = find_functions(text, profile.extractor)
         for ln in lines:
             if rel == target.repo_relpath and target.start_line <= ln <= target.end_line:
                 continue
-            # Scan backwards up to 80 lines for a plausible enclosing function signature.
-            for back in range(ln - 1, max(-1, ln - 81), -1):
-                line = file_lines[back]
-                if not line or line[0].isspace() or line.lstrip().startswith(("//", "/*", "#", "}")):
-                    continue
-                m = _FUNC_DEF_RE.search(line)
-                if m:
-                    cand = m.group(1).rsplit("::", 1)[-1]
-                    if cand not in seen and len(cand) >= 4 and cand not in ("if", "for", "while", "switch", "return"):
-                        seen.add(cand)
-                        callers.append(cand)
-                        if len(callers) >= max_callers:
-                            return callers
-                    break
+            fn = next((f for f in funcs if f.start_line <= ln <= f.end_line and not f.test), None)
+            if fn is None:
+                continue
+            cand = _symbol_name(fn.name)
+            if cand not in seen and len(cand) >= 4:
+                seen.add(cand)
+                callers.append(cand)
+                if len(callers) >= max_callers:
+                    return callers
     return callers
 
 
@@ -285,7 +285,7 @@ def gather_static_test_snippets(target: Target, max_chars: int = DEFAULT_MAX_STA
         return []
     profile = profile or default_profile()
     repo = target.repo
-    symbol = target.function_name.rsplit("::", 1)[-1]
+    symbol = _symbol_name(target.function_name)
     all_files = _list_repo_files(repo)
     test_files = [f for f in all_files if profile.is_test_path(f)]
     prod_files = [f for f in all_files if not profile.is_test_path(f) and profile.is_source(f)]
@@ -299,7 +299,7 @@ def gather_static_test_snippets(target: Target, max_chars: int = DEFAULT_MAX_STA
         seen_files.add(rel)
 
     # 2. References to direct production callers in test files.
-    callers = _find_direct_callers(repo, prod_files, target, symbol)
+    callers = _find_direct_callers(repo, prod_files, target, symbol, profile=profile)
     for caller in callers:
         for rel, lns in sorted(_grep_files(repo, [f for f in test_files if f not in seen_files], caller).items()):
             candidates.append((1, rel, f"references caller `{caller}`", lns))
@@ -546,7 +546,7 @@ def check_target_match(ctx: dict, target: Target) -> list[str]:
     return mismatches
 
 
-def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CHARS) -> str:
+def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CHARS, fence: str = "cpp") -> str:
     """Render a compact markdown section summarizing existing tests and coverage gaps."""
     lines: list[str] = [
         "# Existing test coverage (summary)",
@@ -584,7 +584,7 @@ def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CH
             if snip:
                 snip_lines = snip.splitlines()[:12]
                 indented = "\n".join("    " + sl for sl in snip_lines)
-                lines.append("  - Key excerpt:\n    ```cpp\n" + indented + "\n    ```")
+                lines.append(f"  - Key excerpt:\n    ```{fence}\n" + indented + "\n    ```")
         lines.append("")
 
     cov = ctx.get("line_coverage") or {}

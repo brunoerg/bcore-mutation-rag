@@ -330,3 +330,35 @@ def test_subsystem_dir_roots_and_aliases():
     assert p.subsystem_for_path("src/lib/net/a.cpp") == "network"  # longest root, then alias
     assert p.subsystem_for_path("src/net/a.cpp") == "network"
     assert p.subsystem_for_path("src/a.cpp") == "other"           # file directly under a root
+    # Absolute paths under ~/src/<repo>/src/... rebase on the last matching root, not ~/src/.
+    assert p.subsystem_for_path("/home/u/src/repo/src/net/a.cpp") == "network"
+    assert load_profile("bitcoin-core").subsystem_for_path("/home/u/src/bitcoin/src/wallet/spend.cpp") == "wallet"
+
+
+def test_empty_logging_pattern_and_index_run_provenance(tmp_path, monkeypatch):
+    from mutant_rag.cli import main
+
+    assert generation.strip_logging("int x = 1;\nreturn x;\n", "") == "int x = 1;\nreturn x;\n"
+    monkeypatch.chdir(tmp_path)
+    rec = synthetic_records()[0].to_dict()
+    rec["project"] = "secp256k1"
+    rec["id"] = "secp256k1:" + rec["id"].split(":", 1)[1]
+    ds = tmp_path / "data" / "secp256k1" / "bugs.jsonl"
+    ds.parent.mkdir(parents=True)
+    ds.write_text(json.dumps(rec) + "\n")
+    assert main(["index", "--project", "secp256k1", "--embedder", "hashing-64", "--runs-dir", "runs"]) == 0
+    run = json.loads(next((tmp_path / "runs").glob("*_index_*/run.json")).read_text())
+    assert run["project"]["name"] == "secp256k1"
+
+
+def test_mining_detects_tests_outside_source_roots(make_repo):
+    from .conftest import commit
+
+    prof = load_profile("libbitcoin-system")
+    repo = make_repo({"src/chain/script.cpp": "int f(int x) { return x + 1; }\n",
+                      "test/chain/script.cpp": "void t() {}\n"}, name="lbs")
+    commit(repo, {"src/chain/script.cpp": "int f(int x) { return x - 1; }\n",
+                  "test/chain/script.cpp": "void t() { f(1); }\n"},
+           "Fix bug in f")
+    (rec,) = mining.mine(repo, mining.MiningConfig(), profile=prof)
+    assert any("tests" in r for r in rec.candidate_reasons)
