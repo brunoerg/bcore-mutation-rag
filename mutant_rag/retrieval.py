@@ -14,7 +14,7 @@ is fully explainable and reproducible from the saved run.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol, Sequence
 
 from .embedding import Embedder, query_texts, text_budget
@@ -70,8 +70,11 @@ class RetrievalFilter:
     subsystems: Sequence[str] = ()
     labels: Sequence[str] = ()
     exclude_commits: Sequence[str] = ()  # e.g. hold out the commit the target came from
+    projects: Sequence[str] = ()  # only bugs from these projects (empty: any)
 
     def __call__(self, r: BugRecord) -> bool:
+        if self.projects and r.project not in self.projects:
+            return False
         if self.subsystems and r.subsystem not in self.subsystems:
             return False
         if self.labels and r.label not in self.labels:
@@ -81,11 +84,11 @@ class RetrievalFilter:
         return True
 
     def is_active(self) -> bool:
-        return bool(self.subsystems or self.labels or self.exclude_commits)
+        return bool(self.subsystems or self.labels or self.exclude_commits or self.projects)
 
     def to_dict(self) -> dict:
         return {"subsystems": list(self.subsystems), "labels": list(self.labels),
-                "exclude_commits": list(self.exclude_commits)}
+                "exclude_commits": list(self.exclude_commits), "projects": list(self.projects)}
 
 
 class Retriever:
@@ -118,6 +121,51 @@ class Retriever:
             cands = rr.rerank(query, cands)
         cands.sort(key=lambda c: (-c.score, c.record.id))  # deterministic tie-breaking
         out = cands[:top_k]
+        for i, c in enumerate(out, 1):
+            c.rank = i
+        return out
+
+
+class MultiRetriever:
+    """Search several indexes (e.g. one per project) as one.
+
+    All indexes must use the same embedder, so cosine scores are comparable and results can be
+    merged by score. A record present in several indexes is returned once, with its best score.
+
+    Scores favor fixes from the target's own codebase, whose naming and idioms match the query
+    whatever the fault, so a plain merge rarely surfaces another project's fixes. With `balance`,
+    each listed project is ranked on its own and the results alternate between them, in that order.
+    """
+
+    def __init__(self, retrievers: Sequence[Retriever]):
+        if not retrievers:
+            raise ValueError("no index to search")
+        names = {(r.index.embedder_name, r.index.dim) for r in retrievers}
+        if len(names) > 1:
+            raise ValueError(f"indexes use different embedders {sorted(names)}; rebuild them with one embedder")
+        self.retrievers = list(retrievers)
+
+    def search(self, query: Query, top_k: int = 5, flt: RetrievalFilter | None = None,
+               balance: Sequence[str] = ()) -> list[RetrievedBug]:
+        flt = flt or RetrievalFilter()
+        if len(balance) <= 1:
+            return self._merged(query, top_k, flt)
+        ranked = [self._merged(query, top_k, replace(flt, projects=(p,))) for p in balance]
+        out: list[RetrievedBug] = []
+        for i in range(top_k):
+            out += [r[i] for r in ranked if i < len(r)]
+        out = out[:top_k]
+        for i, c in enumerate(out, 1):
+            c.rank = i
+        return out
+
+    def _merged(self, query: Query, top_k: int, flt: RetrievalFilter) -> list[RetrievedBug]:
+        best: dict[str, RetrievedBug] = {}
+        for r in self.retrievers:
+            for c in r.search(query, top_k, flt):
+                if c.record.id not in best or c.score > best[c.record.id].score:
+                    best[c.record.id] = c
+        out = sorted(best.values(), key=lambda c: (-c.score, c.record.id))[:top_k]
         for i, c in enumerate(out, 1):
             c.rank = i
         return out

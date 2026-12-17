@@ -216,6 +216,40 @@ name, path and SHA-256 in `run.json`, and generation runs also record them in th
 `validate` reuses the profile the mutants were generated with, so its `[validation]` defaults
 apply without repeating `--build-cmd`/`--test-cmd`.
 
+### Retrieving fixes from other projects
+
+`search`, `generate` and `pr` retrieve only from the target's own project by default. With
+`--from-project NAME` (repeatable), they retrieve from the named projects' indexes
+(`data/<project>/index`) instead. Include the target's own project to keep it. `--from-project all`
+uses every project with an index under `data/`:
+
+```bash
+# A secp256k1 function, inspired by its own fixes and by libbitcoin-system's
+python -m mutant_rag generate --project secp256k1 --file ~/src/secp256k1/src/ecdsa_impl.h \
+    --function secp256k1_ecdsa_sig_parse --from-project secp256k1 --from-project libbitcoin-system --top-k 6
+```
+
+The indexes must be built with the same embedder. `--index-dir` (repeatable) replaces the
+default indexes, for example with a single index built from several datasets. Results are always
+restricted to the selected projects, so a mixed index can be shared.
+
+Similarity favors a project's own fixes, whatever the fault, because they share its naming and
+idioms. Merged purely by score (`--mix score`), secp256k1's 17 accepted fixes took 79 of the 85
+top-5 slots for their own functions, even with libbitcoin-system's 114 fixes and Bitcoin Core's
+254 in the pool. With more than one project selected, the default `--mix balanced` ranks each
+project separately and alternates between them, starting with the target's project. A top-k of
+`k` then keeps only about `k / projects` of the target's own fixes, so raise `--top-k` with it.
+
+Fixes from another project are marked in the prompt ("project: libsecp256k1 (another codebase)").
+The prompt also notes that their names and APIs do not exist in the target, so only the fault
+pattern carries over. `retrieval.json` lists each index and the `balance` order.
+
+Cross-project retrieval helps most when the target's own history is small. In leave-one-out
+retrieval for secp256k1, some foreign fixes are close analogues: libbitcoin's `encode_signature`
+(uninitialized variable) for `secp256k1_ecdsa_sign`, Bitcoin Core's `base_uint::bits` (signed
+shift) for `secp256k1_wnaf_fixed`, and base58/hex decoders for DER parsing. Others come back
+for almost every query, such as libbitcoin's long `ec_sum` and `double_sha256_x1_portable`.
+
 ## Record format (`data/<project>/bugs.jsonl`)
 
 One JSON object per line, one per (commit, file, function):
@@ -381,13 +415,11 @@ compiles and runs a test in temporary worktrees and expects one `killed` and one
 
   On libsecp256k1 (Dec 2026 master, default CMake build), all 930 function definitions match
   exactly (524 in production code, 406 in tests), with none spurious.
-  On libbitcoin-system (May 2026 master), 3,363 of 3,373 production definitions (99.7%) match, and
-  all 4,465 test definitions do. That count includes 88 member templates of class templates where
-  the heuristic also keeps the class template's `TEMPLATE` header line, which clang leaves out but
-  the definition needs (`exact_template_header`). Of the 10 that differ, 8 are the same shape with
-  an explicit `template <...>` line, which the check now also counts as `exact_template_header`,
-  and 2 are constructors whose header is split across `#ifdef` branches. None are missed or
-  spurious.
+  On libbitcoin-system (May 2026 master), 3,371 of 3,373 production definitions (99.9%) match, and
+  all 4,465 test definitions do. That count includes 96 member templates of class templates where
+  the heuristic also keeps the class template's header line (`TEMPLATE` or `template <...>`), which
+  clang leaves out but the definition needs (`exact_template_header`). The 2 that differ are
+  constructors whose header is split across `#ifdef` branches. None are missed or spurious.
 
   The build dir needs a `compile_commands.json` (`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`). A full run
   takes a few minutes. Add each new failure the script finds to `tests/test_cpp.py` as a regression
