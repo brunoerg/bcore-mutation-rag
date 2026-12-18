@@ -1,5 +1,7 @@
-from mutant_rag.cpp import (find_functions, function_at_line, function_by_name, strip_comments_and_strings,
-                            subsystem_for_path)
+from mutant_rag.cpp import find_functions, function_at_line, function_by_name, strip_comments_and_strings
+from mutant_rag.profile import load_profile
+
+subsystem_for_path = load_profile("bitcoin-core").subsystem_for_path
 
 SRC = r'''
 #include <vector>
@@ -171,3 +173,96 @@ def test_header_excludes_leading_comments_and_access_specifiers():
 def test_all_caps_function_is_not_named_like_a_test_macro():
     src = "inline uint32_t R11(uint32_t a, uint32_t b) { return a + b; }\nFUZZ_TARGET(addrman)\n{\n}\n"
     assert names(src) == ["R11", "FUZZ_TARGET(addrman)"]
+
+
+def test_nested_brace_in_aggregate_initializer_is_not_a_function():
+    # libsecp256k1 test vectors: a row with a macro call followed by a nested brace group.
+    src = ("static const struct t v[] = {\n"
+           "    {0xcc, FE_CONST(1, 2), FE_CONST(3, 4), {{1, 2}, {3, 4}}},\n"
+           "    {0x33, FE_CONST(5, 6), FE_CONST(7, 8), {{5, 6}, {7, 8}}},\n"
+           "};\n"
+           "static int f(void) { return 0; }\n")
+    assert [f.name for f in find_functions(src)] == ["f"]
+
+
+C_SRC = """\
+#ifndef SECP256K1_FIELD_IMPL_H
+#define SECP256K1_FIELD_IMPL_H
+
+/* Normalize. */
+SECP256K1_INLINE static int secp256k1_fe_equal(const secp256k1_fe *a, const secp256k1_fe *b) {
+    secp256k1_fe na;
+    VERIFY_CHECK(a->magnitude <= 1);
+    secp256k1_fe_negate(&na, a, 1);
+    return secp256k1_fe_normalizes_to_zero(&na);
+}
+
+#ifdef VERIFY
+static void secp256k1_fe_verify(const secp256k1_fe *a) {
+    secp256k1_fe_impl_verify(a);
+}
+#else
+static void secp256k1_fe_verify(const secp256k1_fe *a) { (void)a; }
+#endif
+
+int secp256k1_ec_seckey_verify(const secp256k1_context* ctx, const unsigned char *seckey)
+    SECP256K1_ARG_NONNULL(1) {
+    ARG_CHECK(seckey != NULL);
+    return 1;
+}
+
+static const secp256k1_ge secp256k1_ge_const_g = SECP256K1_G;
+#endif
+"""
+
+
+def test_secp256k1_style_c():
+    from mutant_rag.profile import load_profile
+
+    funcs = find_functions(C_SRC, load_profile("secp256k1").extractor)
+    assert [(f.name, f.start_line, f.end_line) for f in funcs] == [
+        ("secp256k1_fe_equal", 5, 10),
+        ("secp256k1_fe_verify", 13, 15),
+        ("secp256k1_fe_verify", 17, 17),
+        ("secp256k1_ec_seckey_verify", 20, 24),
+    ]
+
+
+def test_explicit_specialization_is_named_without_template_arguments():
+    src = ("template<>\nconstexpr size_t size_of<xint128_t>() { return bytes<128>; }\n"
+           "template <>\ninline bool ns::is<int>(int x) NOEXCEPT\n{\n    return x;\n}\n")
+    assert [(f.name, f.start_line) for f in find_functions(src)] == [("size_of", 1), ("ns::is", 3)]
+
+
+LIBBITCOIN_IPP = """\
+namespace libbitcoin {
+
+TEMPLATE
+template <size_t Size>
+bool CLASS::
+write(const data_array<Size>& data) NOEXCEPT
+{
+    return write(Size, data.data());
+}
+
+TEMPLATE
+INLINE constexpr void CLASS::
+konstant(buffer_t& buffer) NOEXCEPT
+{
+    buffer[0] += 1;
+}
+
+} // namespace libbitcoin
+"""
+
+
+def test_libbitcoin_style_ipp_and_error_maps():
+    from mutant_rag.profile import load_profile
+
+    cfg = load_profile("libbitcoin-system").extractor
+    funcs = find_functions(LIBBITCOIN_IPP, cfg)
+    # The TEMPLATE line belongs to the definition: the text is not valid without it.
+    # Named without the `CLASS::` macro (the line break ends the qualified name), as clang spells them.
+    assert [(f.name, f.start_line, f.end_line) for f in funcs] == [("write", 3, 9), ("konstant", 11, 16)]
+    error_map = 'DEFINE_ERROR_T_MESSAGE_MAP(error)\n{\n    { success, "success" },\n};\nint f() { return 1; }\n'
+    assert [f.name for f in find_functions(error_map, cfg)] == ["f"]

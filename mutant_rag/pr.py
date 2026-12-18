@@ -1,7 +1,7 @@
 """Incremental (PR / diff-based) mutation testing: find the functions a change touches.
 
 Given a base and a head revision, the diff `merge-base(base, head)..head` is mapped to the
-C++ functions it touches in the *head* version of each file. Each touched function becomes a
+functions it touches in the *head* version of each file. Each touched function becomes a
 mutation target, together with the set of file lines the change added or modified, so that
 generation can focus on (and post-processing can enforce) mutants on changed code.
 
@@ -17,14 +17,12 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .cpp import CppFunction, find_functions, is_cpp_source, subsystem_for_path
-from .mining import EXCLUDED_PREFIXES, is_production_cpp
+from .functions import SourceFunction, find_functions
+from .profile import ProjectProfile, default_profile
 from .target import Target
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", re.M)
 _NEW_PATH = re.compile(r"^\+\+\+ (?:b/(.*)|/dev/null)$", re.M)
-# Third-party subtrees are never mutated, even with --include-tests.
-VENDORED_PREFIXES = tuple(p for p in EXCLUDED_PREFIXES if not re.search(r"(test|bench)/$", p))
 
 
 class DiffError(RuntimeError):
@@ -93,23 +91,26 @@ def parse_changed_lines(diff_text: str) -> dict[str, set[int]]:
 @dataclass
 class ChangedFunction:
     path: str  # repo-relative
-    function: CppFunction
+    function: SourceFunction
     changed_lines: list[int]  # file line numbers (head side) inside the function
     source: str  # full head-side file text
+    subsystem: str = "other"
 
     def target(self, repo: Path) -> Target:
         f = self.function
         return Target(repo / self.path, self.source, f.start, f.end, f.name, f.start_line, f.end_line,
-                      repo, self.path, subsystem_for_path(self.path))
+                      repo, self.path, self.subsystem)
 
 
-def path_selected(path: str, patterns: list[str] | None, include_tests: bool) -> bool:
+def path_selected(path: str, patterns: list[str] | None, include_tests: bool,
+                  profile: ProjectProfile | None = None) -> bool:
+    profile = profile or default_profile()
     if patterns and not any(fnmatch.fnmatch(path, p) for p in patterns):
         return False
-    if is_production_cpp(path):
+    if profile.is_production(path):
         return True
     # Tests/benches/fuzz targets only when asked for; vendored subtrees never.
-    return include_tests and is_cpp_source(path) and not path.startswith(VENDORED_PREFIXES)
+    return include_tests and profile.is_source(path) and not profile.is_vendored(path)
 
 
 @dataclass
@@ -120,21 +121,24 @@ class ChangeSet:
 
 
 def changed_functions(rng: DiffRange, paths: list[str] | None = None,
-                      include_tests: bool = False) -> ChangeSet:
+                      include_tests: bool = False, profile: ProjectProfile | None = None) -> ChangeSet:
+    profile = profile or default_profile()
     diff = _git(rng.repo, "diff", "-U0", "--no-color", "--no-ext-diff", "-M", rng.merge_base, rng.head_commit)
     funcs: list[ChangedFunction] = []
     skipped: dict[str, str] = {}
     unmapped: dict[str, list[int]] = {}
     for path, lines in parse_changed_lines(diff).items():
-        if not path_selected(path, paths, include_tests):
-            skipped[path] = "not selected (non-production C++ or --path filter)"
+        if not path_selected(path, paths, include_tests, profile):
+            skipped[path] = "not selected (non-production source or --path filter)"
             continue
         src = _git(rng.repo, "show", f"{rng.head_commit}:{path}")
         remaining = set(lines)
-        for f in find_functions(src):
+        for f in find_functions(src, profile.extractor):
+            if f.test and not include_tests:
+                continue  # inline test code (Rust #[cfg(test)]): its lines are reported unmapped
             inside = sorted(l for l in lines if f.start_line <= l <= f.end_line)
             if inside:
-                funcs.append(ChangedFunction(path, f, inside, src))
+                funcs.append(ChangedFunction(path, f, inside, src, profile.subsystem_for_path(path)))
                 remaining -= set(inside)
         if remaining:
             unmapped[path] = sorted(remaining)

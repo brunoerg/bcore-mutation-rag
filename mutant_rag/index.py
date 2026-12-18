@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -174,6 +175,7 @@ class BugIndex:
             "metric": "inner_product_on_l2_normalized (cosine)",
             "text_format_version": TEXT_FORMAT_VERSION,
             "count": len(self.entries),
+            "projects": dict(sorted(Counter(e.record.project for e in self.entries.values()).items())),
             "faiss_version": faiss.__version__,
             "created_at": self.created_at,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

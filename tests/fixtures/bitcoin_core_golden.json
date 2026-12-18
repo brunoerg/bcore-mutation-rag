@@ -1,0 +1,439 @@
+{
+ "functions": {
+  "annotated": [
+   [
+    "f",
+    3,
+    3
+   ],
+   [
+    "main",
+    5,
+    8
+   ],
+   [
+    "h",
+    9,
+    9
+   ]
+  ],
+  "target_mempool": [
+   [
+    "CTxMemPool::LimitSize",
+    4,
+    14
+   ]
+  ]
+ },
+ "gen_system": "You are a mutation-testing assistant for Bitcoin Core (C++). You generate realistic mutants: small, plausible faults of the kind real developers introduced and later fixed. You never have tool access and must answer only with the requested JSON object.",
+ "is_production": {
+  "/abs/bitcoin/src/script/interpreter.cpp": false,
+  "README.md": false,
+  "doc/release-notes.md": false,
+  "lib/src/wallet/a.cpp": false,
+  "src/addrman.h": true,
+  "src/bench/foo.cpp": false,
+  "src/bitcoin-cli.cpp": true,
+  "src/common/args.cpp": true,
+  "src/crc32c/src/a.cc": false,
+  "src/crypto/ctaes/ctaes.c": false,
+  "src/crypto/sha256.cpp": true,
+  "src/foo_fuzz.cpp": false,
+  "src/foo_test.h": false,
+  "src/http.cpp": true,
+  "src/init.cpp": true,
+  "src/ipc/libmultiprocess/a.cpp": false,
+  "src/ipc/x.cpp": true,
+  "src/kernel/chain.cpp": true,
+  "src/key.cpp": true,
+  "src/leveldb/db/db_impl.cc": false,
+  "src/minisketch/src/a.cpp": false,
+  "src/net_processing.cpp": true,
+  "src/node/miner.cpp": true,
+  "src/pow.cpp": true,
+  "src/qt/main.cpp": true,
+  "src/qt/test/x.cpp": false,
+  "src/rpc/blockchain.cpp": true,
+  "src/secp256k1/src/secp256k1.c": false,
+  "src/streams.h": true,
+  "src/test/fuzz/addrman.cpp": false,
+  "src/test/util_tests.cpp": false,
+  "src/txmempool.cpp": true,
+  "src/univalue/lib/univalue.cpp": false,
+  "src/validation.cpp": true,
+  "src/wallet/spend.cpp": true,
+  "src/wallet/test/spend_tests.cpp": false,
+  "src/x.c": false,
+  "src/x.cxx": true,
+  "src/x.hpp": true,
+  "src/zmq/z.cpp": true,
+  "test/functional/feature_x.py": false
+ },
+ "is_test_path": {
+  "/abs/bitcoin/src/script/interpreter.cpp": false,
+  "README.md": false,
+  "doc/release-notes.md": false,
+  "lib/src/wallet/a.cpp": false,
+  "src/addrman.h": false,
+  "src/bench/foo.cpp": false,
+  "src/bitcoin-cli.cpp": false,
+  "src/common/args.cpp": false,
+  "src/crc32c/src/a.cc": false,
+  "src/crypto/ctaes/ctaes.c": false,
+  "src/crypto/sha256.cpp": false,
+  "src/foo_fuzz.cpp": false,
+  "src/foo_test.h": true,
+  "src/http.cpp": false,
+  "src/init.cpp": false,
+  "src/ipc/libmultiprocess/a.cpp": false,
+  "src/ipc/x.cpp": false,
+  "src/kernel/chain.cpp": false,
+  "src/key.cpp": false,
+  "src/leveldb/db/db_impl.cc": false,
+  "src/minisketch/src/a.cpp": false,
+  "src/net_processing.cpp": false,
+  "src/node/miner.cpp": false,
+  "src/pow.cpp": false,
+  "src/qt/main.cpp": false,
+  "src/qt/test/x.cpp": true,
+  "src/rpc/blockchain.cpp": false,
+  "src/secp256k1/src/secp256k1.c": false,
+  "src/streams.h": false,
+  "src/test/fuzz/addrman.cpp": true,
+  "src/test/util_tests.cpp": true,
+  "src/txmempool.cpp": false,
+  "src/univalue/lib/univalue.cpp": false,
+  "src/validation.cpp": false,
+  "src/wallet/spend.cpp": false,
+  "src/wallet/test/spend_tests.cpp": true,
+  "src/x.c": false,
+  "src/x.cxx": false,
+  "src/x.hpp": false,
+  "src/zmq/z.cpp": false,
+  "test/functional/feature_x.py": true
+ },
+ "pr_selected": {
+  "/abs/bitcoin/src/script/interpreter.cpp": [
+   false,
+   true
+  ],
+  "README.md": [
+   false,
+   false
+  ],
+  "doc/release-notes.md": [
+   false,
+   false
+  ],
+  "lib/src/wallet/a.cpp": [
+   false,
+   true
+  ],
+  "src/addrman.h": [
+   true,
+   true
+  ],
+  "src/bench/foo.cpp": [
+   false,
+   true
+  ],
+  "src/bitcoin-cli.cpp": [
+   true,
+   true
+  ],
+  "src/common/args.cpp": [
+   true,
+   true
+  ],
+  "src/crc32c/src/a.cc": [
+   false,
+   false
+  ],
+  "src/crypto/ctaes/ctaes.c": [
+   false,
+   false
+  ],
+  "src/crypto/sha256.cpp": [
+   true,
+   true
+  ],
+  "src/foo_fuzz.cpp": [
+   false,
+   true
+  ],
+  "src/foo_test.h": [
+   false,
+   true
+  ],
+  "src/http.cpp": [
+   true,
+   true
+  ],
+  "src/init.cpp": [
+   true,
+   true
+  ],
+  "src/ipc/libmultiprocess/a.cpp": [
+   false,
+   false
+  ],
+  "src/ipc/x.cpp": [
+   true,
+   true
+  ],
+  "src/kernel/chain.cpp": [
+   true,
+   true
+  ],
+  "src/key.cpp": [
+   true,
+   true
+  ],
+  "src/leveldb/db/db_impl.cc": [
+   false,
+   false
+  ],
+  "src/minisketch/src/a.cpp": [
+   false,
+   false
+  ],
+  "src/net_processing.cpp": [
+   true,
+   true
+  ],
+  "src/node/miner.cpp": [
+   true,
+   true
+  ],
+  "src/pow.cpp": [
+   true,
+   true
+  ],
+  "src/qt/main.cpp": [
+   true,
+   true
+  ],
+  "src/qt/test/x.cpp": [
+   false,
+   true
+  ],
+  "src/rpc/blockchain.cpp": [
+   true,
+   true
+  ],
+  "src/secp256k1/src/secp256k1.c": [
+   false,
+   false
+  ],
+  "src/streams.h": [
+   true,
+   true
+  ],
+  "src/test/fuzz/addrman.cpp": [
+   false,
+   true
+  ],
+  "src/test/util_tests.cpp": [
+   false,
+   true
+  ],
+  "src/txmempool.cpp": [
+   true,
+   true
+  ],
+  "src/univalue/lib/univalue.cpp": [
+   false,
+   false
+  ],
+  "src/validation.cpp": [
+   true,
+   true
+  ],
+  "src/wallet/spend.cpp": [
+   true,
+   true
+  ],
+  "src/wallet/test/spend_tests.cpp": [
+   false,
+   true
+  ],
+  "src/x.c": [
+   false,
+   false
+  ],
+  "src/x.cxx": [
+   true,
+   true
+  ],
+  "src/x.hpp": [
+   true,
+   true
+  ],
+  "src/zmq/z.cpp": [
+   true,
+   true
+  ],
+  "test/functional/feature_x.py": [
+   false,
+   false
+  ]
+ },
+ "prompt_plain": "# Task\n\nGenerate up to 5 distinct mutants of the TARGET FUNCTION below, each inspired by one or more of the HISTORICAL BUG FIXES. Each historical fix shows the correct code (+) replacing buggy code (-); a good mutant re-introduces an analogous fault into the target function.\n\n# Requirements\n\n1. Localized: each mutant changes at most 3 contiguous lines, inside the target function only.\n2. Behavior-changing: the mutant must change runtime behavior for some reachable input. Do NOT produce refactorings, renamings, comment/whitespace-only changes, or edits you believe are semantically equivalent.\n   Do NOT mutate logging or printing: leave LogPrintf/LogPrint/LogInfo/LogDebug/LogTrace/LogWarning/LogError/LogPrintLevel/WalletLogPrintf calls, printf/fprintf, and std::cout/std::cerr output untouched (their format strings, arguments, and whether they run). Log output is not tested, so such mutants are useless. Target the surrounding program logic instead.\n3. Must still compile: keep types, names and syntax valid C++.\n4. `original_snippet` must be copied VERBATIM from the target function (including indentation) and must occur exactly once in it. Prefer whole lines.\n5. Cite the historical bug IDs that inspired each mutant, copying each full ID exactly as written after `Historical bug ID:` (project:commit:path:function, not just the commit hash); explain the analogy in `explanation`.\n6. Prefer realistic faults (boundary conditions, missing checks, wrong operator, wrong variable, missing lock, incorrect state update, integer overflow) over arbitrary changes. Do not output duplicate mutants.\n\n# Historical bug fixes\n\n## Historical bug ID: bitcoin-core:5e5ed1516dea:src/txmempool.cpp:CTxMemPool::TrimToSize\n- commit: 5e5ed1516dea4dc7cd5f7743f1e0200276e370e7\n- file: src/txmempool.cpp\n- function: CTxMemPool::TrimToSize\n- subsystem: mempool\n- commit message: mempool: fix off-by-one when trimming to size\n\n```diff\n--- a/src/txmempool.cpp\n+++ b/src/txmempool.cpp\n@@ -1,6 +1,6 @@\n void CTxMemPool::TrimToSize(size_t sizelimit)\n {\n-    while (!mapTx.empty() && DynamicMemoryUsage() >= sizelimit) {\n+    while (!mapTx.empty() && DynamicMemoryUsage() > sizelimit) {\n         RemoveWorst();\n     }\n }\n```\n\n## Historical bug ID: bitcoin-core:5e5ea4e5a4ac:src/net_processing.cpp:PeerManagerImpl::ProcessGetData\n- commit: 5e5ea4e5a4accb757ef69e31b90ee6269d24137d\n- file: src/net_processing.cpp\n- function: PeerManagerImpl::ProcessGetData\n- subsystem: p2p\n- commit message: net: take cs_main before reading the block index\n\n```diff\n--- a/src/net_processing.cpp\n+++ b/src/net_processing.cpp\n@@ -1,5 +1,6 @@\n void PeerManagerImpl::ProcessGetData(CNode& pfrom)\n {\n+    LOCK(cs_main);\n     const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);\n     if (pindex && pindex->nStatus & BLOCK_HAVE_DATA) {\n         SendBlock(pfrom, *pindex);\n```\n\n## Historical bug ID: bitcoin-core:5e5e7b5e0b3b:src/wallet/spend.cpp:SelectCoinsBnB\n- commit: 5e5e7b5e0b3b8facf17ec2ffda257f8ef7f4ad90\n- file: src/wallet/spend.cpp\n- function: SelectCoinsBnB\n- subsystem: wallet\n- commit message: wallet: fix integer overflow in selection target\n\n```diff\n--- a/src/wallet/spend.cpp\n+++ b/src/wallet/spend.cpp\n@@ -1,6 +1,6 @@\n bool SelectCoinsBnB(std::vector<OutputGroup>& utxo_pool, const CAmount& selection_target)\n {\n-    int curr_value = 0;\n+    CAmount curr_value = 0;\n     for (const OutputGroup& group : utxo_pool) {\n         curr_value += group.GetSelectionAmount();\n     }\n```\n\n# Target function\n\nFile: examples/target_mempool.cpp (subsystem: other)\n\n```cpp\nvoid CTxMemPool::LimitSize(size_t limit, size_t& removed)\n{\n    removed = 0;\n    while (!mapTx.empty() && DynamicMemoryUsage() > limit) {\n        RemoveWorst();\n        ++removed;\n    }\n    if (removed > 0 && m_opts.signals) {\n        m_opts.signals->MempoolTrimmed(removed);\n    }\n}\n```\n",
+ "prompt_tc_pr": "# Task\n\nGenerate up to 3 distinct mutants of the TARGET FUNCTION below, each inspired by one or more of the HISTORICAL BUG FIXES. Each historical fix shows the correct code (+) replacing buggy code (-); a good mutant re-introduces an analogous fault into the target function.\n\n# Requirements\n\n1. Localized: each mutant changes at most 3 contiguous lines, inside the target function only.\n2. Behavior-changing: the mutant must change runtime behavior for some reachable input. Do NOT produce refactorings, renamings, comment/whitespace-only changes, or edits you believe are semantically equivalent.\n   Do NOT mutate logging or printing: leave LogPrintf/LogPrint/LogInfo/LogDebug/LogTrace/LogWarning/LogError/LogPrintLevel/WalletLogPrintf calls, printf/fprintf, and std::cout/std::cerr output untouched (their format strings, arguments, and whether they run). Log output is not tested, so such mutants are useless. Target the surrounding program logic instead.\n3. Must still compile: keep types, names and syntax valid C++.\n4. `original_snippet` must be copied VERBATIM from the target function (including indentation) and must occur exactly once in it. Prefer whole lines.\n5. Cite the historical bug IDs that inspired each mutant, copying each full ID exactly as written after `Historical bug ID:` (project:commit:path:function, not just the commit hash); explain the analogy in `explanation`.\n6. Prefer realistic faults (boundary conditions, missing checks, wrong operator, wrong variable, missing lock, incorrect state update, integer overflow) over arbitrary changes. Do not output duplicate mutants.\n7. Test-gap focus: an EXISTING TEST COVERAGE summary is provided below. Prefer historical-bug-analogous faults targeting untested edge cases, unchecked invariants, or weakly asserted paths rather than faults trivially caught by an explicit existing assertion. Do NOT evade tests with equivalent, unreachable, or unobservable edits \u2014 in `why_existing_tests_may_miss`, explain both why current tests may miss the fault and what concrete reachable input and assertion WOULD catch it.\n\n# Historical bug fixes\n\n## Historical bug ID: bitcoin-core:5e5ed1516dea:src/txmempool.cpp:CTxMemPool::TrimToSize\n- commit: 5e5ed1516dea4dc7cd5f7743f1e0200276e370e7\n- file: src/txmempool.cpp\n- function: CTxMemPool::TrimToSize\n- subsystem: mempool\n- commit message: mempool: fix off-by-one when trimming to size\n\n```diff\n--- a/src/txmempool.cpp\n+++ b/src/txmempool.cpp\n@@ -1,6 +1,6 @@\n void CTxMemPool::TrimToSize(size_t sizelimit)\n {\n-    while (!mapTx.empty() && DynamicMemoryUsage() >= sizelimit) {\n+    while (!mapTx.empty() && DynamicMemoryUsage() > sizelimit) {\n         RemoveWorst();\n     }\n }\n```\n\n## Historical bug ID: bitcoin-core:5e5ea4e5a4ac:src/net_processing.cpp:PeerManagerImpl::ProcessGetData\n- commit: 5e5ea4e5a4accb757ef69e31b90ee6269d24137d\n- file: src/net_processing.cpp\n- function: PeerManagerImpl::ProcessGetData\n- subsystem: p2p\n- commit message: net: take cs_main before reading the block index\n\n```diff\n--- a/src/net_processing.cpp\n+++ b/src/net_processing.cpp\n@@ -1,5 +1,6 @@\n void PeerManagerImpl::ProcessGetData(CNode& pfrom)\n {\n+    LOCK(cs_main);\n     const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);\n     if (pindex && pindex->nStatus & BLOCK_HAVE_DATA) {\n         SendBlock(pfrom, *pindex);\n```\n\n## Historical bug ID: bitcoin-core:5e5e7b5e0b3b:src/wallet/spend.cpp:SelectCoinsBnB\n- commit: 5e5e7b5e0b3b8facf17ec2ffda257f8ef7f4ad90\n- file: src/wallet/spend.cpp\n- function: SelectCoinsBnB\n- subsystem: wallet\n- commit message: wallet: fix integer overflow in selection target\n\n```diff\n--- a/src/wallet/spend.cpp\n+++ b/src/wallet/spend.cpp\n@@ -1,6 +1,6 @@\n bool SelectCoinsBnB(std::vector<OutputGroup>& utxo_pool, const CAmount& selection_target)\n {\n-    int curr_value = 0;\n+    CAmount curr_value = 0;\n     for (const OutputGroup& group : utxo_pool) {\n         curr_value += group.GetSelectionAmount();\n     }\n```\n\n# Existing test coverage (summary)\n\nThe tests below already exercise the target function. Use this to avoid generating mutants that are trivially killed by an explicit existing assertion, while STILL prioritizing realistic, behavior-changing faults grounded in the historical bug fixes above.\n\n- Do NOT evade tests by producing equivalent, unreachable, or unobservable edits.\n- Prefer historical-bug-analogous faults targeting untested edge cases, unchecked invariants, boundary conditions, or weakly asserted paths.\n\n## Known test assertions\n- `src/test/mempool_tests.cpp` (unit)\n  - Covers: x\n  - Asserts: BOOST_CHECK\n\n## Potential blind spots / weakly asserted paths\n- g\n\n# Target function\n\nFile: examples/target_mempool.cpp (subsystem: other)\n\n```cpp\nvoid CTxMemPool::LimitSize(size_t limit, size_t& removed)\n{\n    removed = 0;\n    while (!mapTx.empty() && DynamicMemoryUsage() > limit) {\n        RemoveWorst();\n        ++removed;\n    }\n    if (removed > 0 && m_opts.signals) {\n        m_opts.signals->MempoolTrimmed(removed);\n    }\n}\n```\n\n# Lines changed by the pull request\n\nThis function was added or modified by a code change under review. The goal is to check whether the change's tests detect faults in the NEW code, so every mutant MUST modify at least one of the lines below or within 1 line(s) of them. Mutants elsewhere in the function will be discarded. Line numbers are relative to the first line of the target function and are NOT part of the code; never copy them into `original_snippet`.\n\n```\n   3 |     removed = 0;\n```\n",
+ "score": {
+  "build: fix -Wunused": [
+   -1.0,
+   [
+    "mentions fix (+1)",
+    "build/CI/warnings (-2)"
+   ]
+  ],
+  "doc: fix typo": [
+   -4.0,
+   [
+    "mentions fix (+1)",
+    "typo (-3)",
+    "docs/comments (-2)"
+   ]
+  ],
+  "guix: bump": [
+   -2.0,
+   [
+    "build/CI/warnings (-2)"
+   ]
+  ],
+  "net: fix crash on disconnect\n\nThis fixes a data race.": [
+   5.0,
+   [
+    "mentions fix (+1)",
+    "crash (+2)",
+    "concurrency (+2)"
+   ]
+  ],
+  "scripted-diff: fix naming": [
+   -6.0,
+   [
+    "mentions fix (+1)",
+    "scripted-diff (-4)",
+    "non-behavioral fix (-3)"
+   ]
+  ],
+  "validation: fix integer overflow in CheckBlock": [
+   3.0,
+   [
+    "mentions fix (+1)",
+    "overflow/underflow (+2)"
+   ]
+  ]
+ },
+ "strip_logging": "\n\nb = 1; \n\n\nc();",
+ "subsystem": {
+  "/abs/bitcoin/src/script/interpreter.cpp": "script",
+  "README.md": "other",
+  "doc/release-notes.md": "other",
+  "lib/src/wallet/a.cpp": "wallet",
+  "src/addrman.h": "p2p",
+  "src/bench/foo.cpp": "bench",
+  "src/bitcoin-cli.cpp": "cli",
+  "src/common/args.cpp": "common",
+  "src/crc32c/src/a.cc": "other",
+  "src/crypto/ctaes/ctaes.c": "crypto",
+  "src/crypto/sha256.cpp": "crypto",
+  "src/foo_fuzz.cpp": "other",
+  "src/foo_test.h": "other",
+  "src/http.cpp": "rpc",
+  "src/init.cpp": "init",
+  "src/ipc/libmultiprocess/a.cpp": "ipc",
+  "src/ipc/x.cpp": "ipc",
+  "src/kernel/chain.cpp": "kernel",
+  "src/key.cpp": "keys",
+  "src/leveldb/db/db_impl.cc": "other",
+  "src/minisketch/src/a.cpp": "other",
+  "src/net_processing.cpp": "p2p",
+  "src/node/miner.cpp": "node",
+  "src/pow.cpp": "consensus",
+  "src/qt/main.cpp": "gui",
+  "src/qt/test/x.cpp": "gui",
+  "src/rpc/blockchain.cpp": "rpc",
+  "src/secp256k1/src/secp256k1.c": "other",
+  "src/streams.h": "serialization",
+  "src/test/fuzz/addrman.cpp": "test",
+  "src/test/util_tests.cpp": "test",
+  "src/txmempool.cpp": "mempool",
+  "src/univalue/lib/univalue.cpp": "other",
+  "src/validation.cpp": "validation",
+  "src/wallet/spend.cpp": "wallet",
+  "src/wallet/test/spend_tests.cpp": "wallet",
+  "src/x.c": "other",
+  "src/x.cxx": "other",
+  "src/x.hpp": "other",
+  "src/zmq/z.cpp": "zmq",
+  "test/functional/feature_x.py": "other"
+ },
+ "target": {
+  "code": "void CTxMemPool::LimitSize(size_t limit, size_t& removed)\n{\n    removed = 0;\n    while (!mapTx.empty() && DynamicMemoryUsage() > limit) {\n        RemoveWorst();\n        ++removed;\n    }\n    if (removed > 0 && m_opts.signals) {\n        m_opts.signals->MempoolTrimmed(removed);\n    }\n}",
+  "code_sha256": "61bf937921aee822ba503685a6576509bb54b81cfdb6710d8cf50580ae1f38cf",
+  "end_line": 14,
+  "file_sha256": "5582aad6ff51027f2afd3b4e98a130c3059b6804e11ccf87d7d7fbd620477cc8",
+  "function_name": "CTxMemPool::LimitSize",
+  "repo_relpath": "examples/target_mempool.cpp",
+  "start_line": 4,
+  "subsystem": "other"
+ },
+ "tc_agent_prompt": "# Task\n\nIdentify and summarize the existing tests that exercise the TARGET FUNCTION below.\nFocus on **what behaviors and invariants are explicitly asserted** and **where concrete coverage or assertion gaps remain**. Your summary will later guide mutation testing so it focuses on realistic blind spots instead of trivially-killed faults.\n\n# Target function\n\n- File: `examples/target_mempool.cpp` (lines 4-14, subsystem: `other`)\n- Function: `CTxMemPool::LimitSize`\n\n```cpp\n    4: void CTxMemPool::LimitSize(size_t limit, size_t& removed)\n    5: {\n    6:     removed = 0;\n    7:     while (!mapTx.empty() && DynamicMemoryUsage() > limit) {\n    8:         RemoveWorst();\n    9:         ++removed;\n   10:     }\n   11:     if (removed > 0 && m_opts.signals) {\n   12:         m_opts.signals->MempoolTrimmed(removed);\n   13:     }\n   14: }\n```\n\n# Instructions\n\n1. Use your read-only search/read tools to inspect the repository for tests covering this function:\n   - C++ unit tests (e.g. `src/test/`)\n   - Python functional tests (e.g. `test/functional/`) that reach it indirectly via RPC/P2P/options\n   - Fuzz harnesses (e.g. `src/test/fuzz/`) if relevant\n2. Trace direct references AND important 1\u20132 hop callers so indirect coverage is not missed.\n3. Keep the output concise and assertion-oriented: list the exact assertions (`BOOST_CHECK*`, `assert_equal`, RPC error checks, etc.) rather than copying whole test files. Keep any `snippet` <= 25 lines.\n4. In `observed_gaps`, list concrete branches, edge cases, boundary values, or invariants of the target function that do NOT appear to be asserted by the tests you found.\n5. In `suggested_test_cmds`, list concrete commands to run the relevant tests.\n6. Never modify any file in the repository.\n",
+ "tc_agent_system": "You are a read-only test-coverage analyst for Bitcoin Core, a C++ codebase. Your job is to inspect the repository using only read/search tools to find existing unit, functional, and fuzz tests that directly or indirectly exercise a target function, summarize what behaviors and assertions those tests actually check, and identify concrete untested or weakly asserted edge cases. Never attempt to modify any file. Answer ONLY with the requested JSON object.",
+ "tc_schema_cmds": {
+  "description": "Runnable commands for the relevant tests (e.g. build/bin/test_bitcoin --run_test=... or build/test/functional/....py).",
+  "items": {
+   "type": "string"
+  },
+  "type": "array"
+ },
+ "tc_static_prompt": "# Task\n\nIdentify and summarize the existing tests that exercise the TARGET FUNCTION below.\nFocus on **what behaviors and invariants are explicitly asserted** and **where concrete coverage or assertion gaps remain**. Your summary will later guide mutation testing so it focuses on realistic blind spots instead of trivially-killed faults.\n\n# Target function\n\n- File: `examples/target_mempool.cpp` (lines 4-14, subsystem: `other`)\n- Function: `CTxMemPool::LimitSize`\n\n```cpp\n    4: void CTxMemPool::LimitSize(size_t limit, size_t& removed)\n    5: {\n    6:     removed = 0;\n    7:     while (!mapTx.empty() && DynamicMemoryUsage() > limit) {\n    8:         RemoveWorst();\n    9:         ++removed;\n   10:     }\n   11:     if (removed > 0 && m_opts.signals) {\n   12:         m_opts.signals->MempoolTrimmed(removed);\n   13:     }\n   14: }\n```\n\n# Instructions\n\n1. Analyze the CANDIDATE TEST EXCERPTS below against the target function.\n2. Include only tests that plausibly exercise the target function (directly or via a caller).\n3. Summarize concrete `covered_behaviors` and `key_assertions` checked by each test (keep `snippet` <= 25 lines).\n4. In `observed_gaps`, list concrete branches, edge cases, boundary values, or invariants of the target function that appear untested or weakly asserted.\n5. In `suggested_test_cmds`, list concrete commands to run the relevant tests (if inferable from the paths/names).\n\n# Candidate test excerpts\n\n(No candidate test files referencing this function or its callers were found automatically.)\n",
+ "tc_static_system": "You are a test-coverage analyst for Bitcoin Core, a C++ codebase. Given a target function and candidate test excerpts, summarize which tests exercise the target function, what behaviors and assertions they check, and what edge cases or invariants appear untested or weakly asserted. You have no tool access and must answer ONLY with the requested JSON object.",
+ "test_kind": {
+  "/abs/bitcoin/src/script/interpreter.cpp": "other",
+  "README.md": "other",
+  "doc/release-notes.md": "other",
+  "lib/src/wallet/a.cpp": "other",
+  "src/addrman.h": "other",
+  "src/bench/foo.cpp": "other",
+  "src/bitcoin-cli.cpp": "other",
+  "src/common/args.cpp": "other",
+  "src/crc32c/src/a.cc": "other",
+  "src/crypto/ctaes/ctaes.c": "other",
+  "src/crypto/sha256.cpp": "other",
+  "src/foo_fuzz.cpp": "other",
+  "src/foo_test.h": "other",
+  "src/http.cpp": "other",
+  "src/init.cpp": "other",
+  "src/ipc/libmultiprocess/a.cpp": "other",
+  "src/ipc/x.cpp": "other",
+  "src/kernel/chain.cpp": "other",
+  "src/key.cpp": "other",
+  "src/leveldb/db/db_impl.cc": "other",
+  "src/minisketch/src/a.cpp": "other",
+  "src/net_processing.cpp": "other",
+  "src/node/miner.cpp": "other",
+  "src/pow.cpp": "other",
+  "src/qt/main.cpp": "other",
+  "src/qt/test/x.cpp": "unit",
+  "src/rpc/blockchain.cpp": "other",
+  "src/secp256k1/src/secp256k1.c": "other",
+  "src/streams.h": "other",
+  "src/test/fuzz/addrman.cpp": "fuzz",
+  "src/test/util_tests.cpp": "unit",
+  "src/txmempool.cpp": "other",
+  "src/univalue/lib/univalue.cpp": "other",
+  "src/validation.cpp": "other",
+  "src/wallet/spend.cpp": "other",
+  "src/wallet/test/spend_tests.cpp": "unit",
+  "src/x.c": "other",
+  "src/x.cxx": "other",
+  "src/x.hpp": "other",
+  "src/zmq/z.cpp": "other",
+  "test/functional/feature_x.py": "functional"
+ },
+ "triage_prompt": "# Task\n\nClassify each of the 2 candidate commits below.\n\n# Criteria\n\nverdict = \"bug_fix\" only if the commit corrects INCORRECT RUNTIME BEHAVIOR of production code that existed before the commit: wrong results, crashes, assertion failures, undefined behavior, overflows, races/missing locks, resource leaks, consensus/policy/protocol violations, security issues, wrong error handling.\n\nverdict = \"not_bug_fix\" for: refactors, renames, moves, style, comments/docs, logging-only or message-wording changes, build/CI/lint fixes, compiler-warning silencing with no behavior change, test-only changes, new features or behavior changes that are design decisions rather than corrections, performance-only work, and \"fixes\" to code that had never been released AND whose fix is purely mechanical.\n\nverdict = \"uncertain\" when the text does not let you decide.\n\nfix_in_this_function: true if the shown function diff itself contains (part of) the actual fix, false if this function only changed as plumbing (signature updates, callers adapted, etc.).\n\nconfidence: your probability that the verdict is correct (0..1). bug_pattern: a short name such as \"off-by-one\", \"missing lock\", \"integer overflow\", \"missing check\", \"wrong variable\", or \"none\".\nreason: one or two sentences citing the evidence.\n\nReturn exactly one result per candidate, using the candidate's ID verbatim.\n\n# Candidates\n\n## Candidate ID: bitcoin-core:5e5ed1516dea:src/txmempool.cpp:CTxMemPool::TrimToSize\n- commit: 5e5ed1516dea4dc7cd5f7743f1e0200276e370e7\n- file: src/txmempool.cpp\n- function: CTxMemPool::TrimToSize\n- subsystem: mempool\n\nCommit message:\n```\nmempool: fix off-by-one when trimming to size\n\nSYNTHETIC EXAMPLE - not a real commit.\n```\n\nFunction diff:\n```diff\n--- a/src/txmempool.cpp\n+++ b/src/txmempool.cpp\n@@ -1,6 +1,6 @@\n void CTxMemPool::TrimToSize(size_t sizelimit)\n {\n-    while (!mapTx.empty() && DynamicMemoryUsage() >= sizelimit) {\n+    while (!mapTx.empty() && DynamicMemoryUsage() > sizelimit) {\n         RemoveWorst();\n     }\n }\n```\n\n## Candidate ID: bitcoin-core:5e5ea4e5a4ac:src/net_processing.cpp:PeerManagerImpl::ProcessGetData\n- commit: 5e5ea4e5a4accb757ef69e31b90ee6269d24137d\n- file: src/net_processing.cpp\n- function: PeerManagerImpl::ProcessGetData\n- subsystem: p2p\n\nCommit message:\n```\nnet: take cs_main before reading the block index\n\nSYNTHETIC EXAMPLE - not a real commit.\n```\n\nFunction diff:\n```diff\n--- a/src/net_processing.cpp\n+++ b/src/net_processing.cpp\n@@ -1,5 +1,6 @@\n void PeerManagerImpl::ProcessGetData(CNode& pfrom)\n {\n+    LOCK(cs_main);\n     const CBlockIndex* pindex = m_chainman.m_blockman.LookupBlockIndex(hash);\n     if (pindex && pindex->nStatus & BLOCK_HAVE_DATA) {\n         SendBlock(pfrom, *pindex);\n```\n",
+ "triage_system": "You are an expert Bitcoin Core reviewer building a dataset of historical bug fixes for mutation-testing research. You have no tools; judge only from the text given and answer only with the requested JSON object. Be conservative: precision matters more than recall."
+}

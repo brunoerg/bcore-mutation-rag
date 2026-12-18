@@ -1,0 +1,63 @@
+# exnode (https://github.com/brunoerg/exnode): a Bitcoin full node in Elixir.
+#
+# Only the Elixir code is covered. The C NIFs in native/ need a profile of their own (a profile
+# has one extractor): copy secp256k1.toml's layout with roots = ["native/"].
+
+name = "exnode"
+display_name = "exnode"
+language = "Elixir"
+code_fence = "elixir"
+
+[sources]
+extensions = [".ex"]
+roots = ["lib/"]
+
+[subsystems]
+default = "core"
+# lib/exnode/p2p/peer/conn.ex -> p2p; lib/exnode/mempool.ex -> core; lib/mix/tasks/x.ex -> tasks
+dir_roots = ["lib/exnode/", "lib/mix/"]
+
+[extractor]
+backend = "tree-sitter"
+grammar = "elixir"
+
+[mining]
+# Conventional Commits subjects. Built-in rules score a bare "fix(scope):" low, since "fix" alone
+# says little; here the type is the author's own classification.
+extra_rules = [
+    { pattern = '^fix(\([^)]*\))?!?:', weight = 1.5, reason = "conventional fix" },
+    { pattern = '^fix\((makefile|ci|build|deps|test|tests|docs)\)', weight = -3.0, reason = "non-code fix scope" },
+    { pattern = '^(ci|chore|docs|test|style|refactor|build)(\([^)]*\))?!?:', weight = -2.0, reason = "non-fix type" },
+    { pattern = '\b(type )?warnings?\b|\bdialyzer\b|\bcredo\b', weight = -1.5, reason = "warnings/lint" },
+]
+max_files = 4
+max_changed_lines = 80
+max_functions_per_commit = 4
+
+[generation]
+do_not_mutate = """
+   Do NOT mutate Logger calls, `@doc`/`@moduledoc`/`@spec` attributes, or `:telemetry` events: \
+they do not change what the node computes.
+"""
+logging_call_pattern = '\bLogger\.(?:debug|info|notice|warning|warn|error|critical)\b|\bIO\.(?:puts|inspect)\('
+fault_examples = """\
+wrong pattern or guard, missing or reordered function clause, inverted condition, off-by-one in \
+binary sizes or ranges, wrong default, wrong tuple tag or atom, swallowed {:error, _}, wrong \
+GenServer state update, missing timeout or monitor"""
+
+[tests]
+path_pattern = '^test/'
+extensions = [".exs", ".ex"]
+kinds = [["unit", '^test/']]
+locations = [
+    "ExUnit tests in `test/exnode/`, which mirrors `lib/exnode/` (e.g. `test/exnode/p2p/` for `lib/exnode/p2p/`)",
+    "Property tests in `test/exnode/properties/` and interop tests against Bitcoin Core in `test/exnode/interop/`",
+    "Shared helpers and fixtures in `test/support/` and `test/fixtures/`",
+]
+assertion_examples = "`assert`, `refute`, `assert_raise`, `assert_receive`, pattern-matching `assert {:ok, _} = ...`, etc."
+cmd_examples = "mix test test/exnode/p2p/peer_test.exs, mix test --only <tag>"
+
+[validation]
+# The NIFs build against libbitcoinkernel from a Bitcoin Core checkout (see the Makefile's CORE_DIR).
+build_cmd = "mix compile"
+test_cmds = ["mix test"]

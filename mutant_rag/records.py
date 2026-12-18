@@ -21,6 +21,10 @@ TRIAGE_NOT_BUG = "not_bug_fix"
 TRIAGE_UNCERTAIN = "uncertain"
 TRIAGE_VERDICTS = (TRIAGE_BUG, TRIAGE_NOT_BUG, TRIAGE_UNCERTAIN)
 
+# Records written before project profiles existed have no `project` and un-namespaced ids
+# (`sha:path:function`); they all came from Bitcoin Core and are upgraded when read.
+LEGACY_PROJECT = "bitcoin-core"
+
 
 def is_indexable(r: "BugRecord", labels: set[str], triage_min_confidence: float | None) -> bool:
     """Human labels always win; triage only admits records nobody has reviewed yet."""
@@ -41,6 +45,7 @@ class BugRecord:
     fixed_code: str
     diff: str
     parent_sha: str = ""
+    project: str = LEGACY_PROJECT  # profile name of the repository the fix comes from
     subsystem: str = "other"
     author_date: str = ""
     label: str = UNREVIEWED
@@ -63,6 +68,11 @@ class BugRecord:
     def triage_accepts(self, min_confidence: float) -> bool:
         return (self.triage_verdict == TRIAGE_BUG and self.triage_confidence >= min_confidence
                 and self.triage_fix_in_function is not False)
+
+    @property
+    def local_id(self) -> str:
+        """The id without its project namespace: `sha:path:function`."""
+        return local_id(self.id)
 
     @property
     def subject(self) -> str:
@@ -88,11 +98,28 @@ class BugRecord:
             raise ValueError(f"record {d.get('id', '?')!r} missing fields: {sorted(missing)}")
         if d.get("label", UNREVIEWED) not in LABELS:
             raise ValueError(f"record {d['id']!r} has invalid label {d['label']!r}")
+        if "project" not in d:  # legacy record: Bitcoin Core, id without namespace
+            d = dict(d, project=LEGACY_PROJECT, id=f"{LEGACY_PROJECT}:{d['id']}")
+        elif not d["id"].startswith(d["project"] + ":"):
+            raise ValueError(f"record {d['id']!r} is not namespaced by its project {d['project']!r}")
         return cls(**{k: v for k, v in d.items() if k in known})
 
 
-def make_record_id(commit_sha: str, file_path: str, function_name: str) -> str:
-    return f"{commit_sha[:12]}:{file_path}:{function_name}"
+def make_record_id(project: str, commit_sha: str, file_path: str, function_name: str) -> str:
+    """`project:sha12:path:function`. The project namespace keeps ids unique across repositories
+    (forks share commits and paths)."""
+    return f"{project}:{commit_sha[:12]}:{file_path}:{function_name}"
+
+
+def local_id(record_id: str) -> str:
+    return record_id.split(":", 1)[1] if ":" in record_id else record_id
+
+
+def find_by_id(records: Iterable[BugRecord], ref: str) -> list[BugRecord]:
+    """Exact id, else a unique prefix of the full or the project-less id (`label --id 1a2b3c`)."""
+    records = list(records)
+    exact = [r for r in records if r.id == ref]
+    return exact or [r for r in records if r.id.startswith(ref) or r.local_id.startswith(ref)]
 
 
 def read_jsonl(path: str | Path) -> Iterator[BugRecord]:

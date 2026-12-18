@@ -1,4 +1,4 @@
-"""Discover and summarize existing tests covering a target C++ function.
+"""Discover and summarize existing tests covering a target function.
 
 Produces a compact `test_context.json` artifact that can optionally be passed to
 `mutant_rag generate --test-context ...` so the mutant generator avoids faults
@@ -19,6 +19,7 @@ to supply exact covered/uncovered line numbers for the target function.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -27,11 +28,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .llm import CLIClient
+from .profile import ProjectProfile, default_profile
 from .target import Target
 from .validation import checkout_fingerprint
 
 TEST_CONTEXT_SCHEMA_VERSION = 1
-TEST_CONTEXT_PROMPT_VERSION = 1
+TEST_CONTEXT_PROMPT_VERSION = 2  # 2: project-specific wording from the project profile
 DISCOVERY_METHODS = ("agent", "static")
 DEFAULT_MAX_STATIC_TEST_CHARS = 24000
 DEFAULT_MAX_PROMPT_CHARS = 4000
@@ -98,23 +100,40 @@ TEST_CONTEXT_LLM_SCHEMA = {
         "suggested_test_cmds": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "Runnable commands for the relevant tests (e.g. build/bin/test_bitcoin --run_test=... or build/test/functional/....py).",
+            "description": "Runnable commands for the relevant tests.",
         },
     },
 }
 
-AGENT_SYSTEM_PROMPT = """\
-You are a read-only test-coverage analyst for a C++ codebase (such as Bitcoin Core). \
+
+def test_context_llm_schema(profile: ProjectProfile | None = None) -> dict:
+    """The LLM schema, with the project's example test commands in the description."""
+    profile = profile or default_profile()
+    if not profile.test_cmd_examples:
+        return TEST_CONTEXT_LLM_SCHEMA
+    schema = copy.deepcopy(TEST_CONTEXT_LLM_SCHEMA)
+    prop = schema["properties"]["suggested_test_cmds"]
+    prop["description"] = prop["description"][:-1] + f" (e.g. {profile.test_cmd_examples})."
+    return schema
+
+_AGENT_SYSTEM_PROMPT = """\
+You are a read-only test-coverage analyst for {project}, a {language} codebase. \
 Your job is to inspect the repository using only read/search tools to find existing unit, \
 functional, and fuzz tests that directly or indirectly exercise a target function, summarize \
 what behaviors and assertions those tests actually check, and identify concrete untested or \
 weakly asserted edge cases. Never attempt to modify any file. Answer ONLY with the requested JSON object."""
 
-STATIC_SYSTEM_PROMPT = """\
-You are a test-coverage analyst for a C++ codebase (such as Bitcoin Core). \
+_STATIC_SYSTEM_PROMPT = """\
+You are a test-coverage analyst for {project}, a {language} codebase. \
 Given a target function and candidate test excerpts, summarize which tests exercise the target \
 function, what behaviors and assertions they check, and what edge cases or invariants appear \
 untested or weakly asserted. You have no tool access and must answer ONLY with the requested JSON object."""
+
+
+def discovery_system_prompt(method: str, profile: ProjectProfile | None = None) -> str:
+    profile = profile or default_profile()
+    tmpl = _AGENT_SYSTEM_PROMPT if method == "agent" else _STATIC_SYSTEM_PROMPT
+    return tmpl.format(project=profile.display_name, language=profile.language)
 
 
 # ---- LCOV coverage parsing --------------------------------------------------
@@ -163,24 +182,15 @@ def empty_line_coverage() -> dict:
 
 # ---- Static test gathering --------------------------------------------------
 
-_TEST_PATH_RE = re.compile(r"(?:^|/)(?:tests?|fuzz)(?:/|$)|_tests?\.|test_[^/]+\.(?:cpp|cc|h|py)$", re.I)
-_TEST_EXTS = {".cpp", ".cc", ".cxx", ".h", ".hpp", ".py"}
 _FUNC_DEF_RE = re.compile(r"\b([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)\s*\(")
 
 
-def _classify_test_kind(relpath: str) -> str:
-    p = relpath.lower()
-    if "/fuzz/" in p or p.startswith("src/test/fuzz"):
-        return "fuzz"
-    if "functional" in p or p.endswith(".py"):
-        return "functional"
-    if "/test/" in p or "/tests/" in p or p.startswith("test/") or p.startswith("tests/"):
-        return "unit"
-    return "other"
+def _classify_test_kind(relpath: str, profile: ProjectProfile | None = None) -> str:
+    return (profile or default_profile()).test_kind(relpath)
 
 
-def _is_test_path(relpath: str) -> bool:
-    return Path(relpath).suffix.lower() in _TEST_EXTS and bool(_TEST_PATH_RE.search(relpath))
+def _is_test_path(relpath: str, profile: ProjectProfile | None = None) -> bool:
+    return (profile or default_profile()).is_test_path(relpath)
 
 
 def _list_repo_files(repo: Path) -> list[str]:
@@ -268,15 +278,17 @@ def _extract_windows(text: str, hit_lines: list[int], radius: int = 15, max_wind
     return out
 
 
-def gather_static_test_snippets(target: Target, max_chars: int = DEFAULT_MAX_STATIC_TEST_CHARS) -> list[dict]:
+def gather_static_test_snippets(target: Target, max_chars: int = DEFAULT_MAX_STATIC_TEST_CHARS,
+                                profile: ProjectProfile | None = None) -> list[dict]:
     """Deterministically collect candidate test excerpts referencing `target` or its callers."""
     if target.repo is None:
         return []
+    profile = profile or default_profile()
     repo = target.repo
     symbol = target.function_name.rsplit("::", 1)[-1]
     all_files = _list_repo_files(repo)
-    test_files = [f for f in all_files if _is_test_path(f)]
-    prod_files = [f for f in all_files if not _is_test_path(f) and Path(f).suffix.lower() in {".cpp", ".cc", ".h", ".hpp"}]
+    test_files = [f for f in all_files if profile.is_test_path(f)]
+    prod_files = [f for f in all_files if not profile.is_test_path(f) and profile.is_source(f)]
 
     candidates: list[tuple[int, str, str, list[int]]] = []  # (priority, relpath, reason, hit_lines)
     seen_files: set[str] = set()
@@ -321,7 +333,7 @@ def gather_static_test_snippets(target: Target, max_chars: int = DEFAULT_MAX_STA
                 excerpt = excerpt[: max(0, budget - 20)] + "\n... (truncated)"
             snippets.append({
                 "path": rel,
-                "kind": _classify_test_kind(rel),
+                "kind": profile.test_kind(rel),
                 "match_reason": reason,
                 "lines": f"{s}-{e}",
                 "excerpt": excerpt,
@@ -339,7 +351,9 @@ def _numbered_code(target: Target) -> str:
 
 
 def build_discovery_prompt(target: Target, method: str, line_coverage: dict | None = None,
-                           static_snippets: list[dict] | None = None) -> str:
+                           static_snippets: list[dict] | None = None,
+                           profile: ProjectProfile | None = None) -> str:
+    profile = profile or default_profile()
     parts = [
         "# Task\n\n"
         "Identify and summarize the existing tests that exercise the TARGET FUNCTION below.\n"
@@ -349,7 +363,7 @@ def build_discovery_prompt(target: Target, method: str, line_coverage: dict | No
         f"# Target function\n\n"
         f"- File: `{target.repo_relpath}` (lines {target.start_line}-{target.end_line}, subsystem: `{target.subsystem}`)\n"
         f"- Function: `{target.function_name}`\n\n"
-        f"```cpp\n{_numbered_code(target)}\n```\n",
+        f"```{profile.code_fence}\n{_numbered_code(target)}\n```\n",
     ]
     if line_coverage and line_coverage.get("source") not in (None, "none"):
         cov = line_coverage.get("covered_lines") or []
@@ -360,15 +374,15 @@ def build_discovery_prompt(target: Target, method: str, line_coverage: dict | No
             f"- Uncovered lines in function: {', '.join(str(x) for x in uncov) if uncov else 'none'}\n"
         )
     if method == "agent":
+        locations = "".join(f"   - {loc}\n" for loc in profile.test_locations)
+        assertions = f" ({profile.assertion_examples})" if profile.assertion_examples else ""
         parts.append(
             "# Instructions\n\n"
-            "1. Use your read-only search/read tools to inspect the repository for tests covering this function:\n"
-            "   - C++ unit tests (e.g. `src/test/`)\n"
-            "   - Python functional tests (e.g. `test/functional/`) that reach it indirectly via RPC/P2P/options\n"
-            "   - Fuzz harnesses (e.g. `src/test/fuzz/`) if relevant\n"
-            "2. Trace direct references AND important 1–2 hop callers so indirect coverage is not missed.\n"
-            "3. Keep the output concise and assertion-oriented: list the exact assertions (`BOOST_CHECK*`, "
-            "`assert_equal`, RPC error checks, etc.) rather than copying whole test files. Keep any `snippet` <= 25 lines.\n"
+            "1. Use your read-only search/read tools to inspect the repository for tests covering this function"
+            + (":\n" + locations if locations else ".\n")
+            + "2. Trace direct references AND important 1–2 hop callers so indirect coverage is not missed.\n"
+            f"3. Keep the output concise and assertion-oriented: list the exact assertions{assertions} "
+            "rather than copying whole test files. Keep any `snippet` <= 25 lines.\n"
             "4. In `observed_gaps`, list concrete branches, edge cases, boundary values, or invariants of the "
             "target function that do NOT appear to be asserted by the tests you found.\n"
             "5. In `suggested_test_cmds`, list concrete commands to run the relevant tests.\n"
@@ -455,7 +469,9 @@ class DiscoveryResult:
 
 def discover_tests(target: Target, client: CLIClient, method: str = "agent",
                    *, coverage_path: str | Path | None = None,
-                   max_static_chars: int = DEFAULT_MAX_STATIC_TEST_CHARS) -> DiscoveryResult:
+                   max_static_chars: int = DEFAULT_MAX_STATIC_TEST_CHARS,
+                   profile: ProjectProfile | None = None) -> DiscoveryResult:
+    profile = profile or default_profile()
     if method not in DISCOVERY_METHODS:
         raise ValueError(f"unknown discovery method {method!r}; expected one of {', '.join(DISCOVERY_METHODS)}")
     if method == "agent" and target.repo is None:
@@ -463,14 +479,16 @@ def discover_tests(target: Target, client: CLIClient, method: str = "agent",
                          "(pass --repo or use --method static)")
 
     line_coverage = parse_lcov(coverage_path, target) if coverage_path else empty_line_coverage()
-    static_snippets = gather_static_test_snippets(target, max_chars=max_static_chars) if method == "static" else []
-    sys_prompt = AGENT_SYSTEM_PROMPT if method == "agent" else STATIC_SYSTEM_PROMPT
-    prompt = build_discovery_prompt(target, method, line_coverage=line_coverage, static_snippets=static_snippets)
+    static_snippets = (gather_static_test_snippets(target, max_chars=max_static_chars, profile=profile)
+                       if method == "static" else [])
+    sys_prompt = discovery_system_prompt(method, profile)
+    prompt = build_discovery_prompt(target, method, line_coverage=line_coverage, static_snippets=static_snippets,
+                                    profile=profile)
 
     before = checkout_fingerprint(target.repo) if (method == "agent" and target.repo is not None) else None
     resp = client.run_json(
         prompt,
-        TEST_CONTEXT_LLM_SCHEMA,
+        test_context_llm_schema(profile),
         system_prompt=sys_prompt,
         readonly_cwd=target.repo if method == "agent" else None,
     )
@@ -528,7 +546,7 @@ def check_target_match(ctx: dict, target: Target) -> list[str]:
     return mismatches
 
 
-def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CHARS) -> str:
+def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CHARS, fence: str = "cpp") -> str:
     """Render a compact markdown section summarizing existing tests and coverage gaps."""
     lines: list[str] = [
         "# Existing test coverage (summary)",
@@ -566,7 +584,7 @@ def format_test_context_prompt(ctx: dict, max_chars: int = DEFAULT_MAX_PROMPT_CH
             if snip:
                 snip_lines = snip.splitlines()[:12]
                 indented = "\n".join("    " + sl for sl in snip_lines)
-                lines.append("  - Key excerpt:\n    ```cpp\n" + indented + "\n    ```")
+                lines.append(f"  - Key excerpt:\n    ```{fence}\n" + indented + "\n    ```")
         lines.append("")
 
     cov = ctx.get("line_coverage") or {}

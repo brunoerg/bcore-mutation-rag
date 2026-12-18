@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from dataclasses import dataclass
 import subprocess
 import sys
 import time
@@ -12,10 +13,20 @@ from pathlib import Path
 
 from . import provenance as prov
 from .llm import BACKENDS
-from .records import CONFIRMED, LABELS, is_indexable, load_records, merge_records, write_jsonl
+from .profile import DEFAULT_PROJECT, ProjectProfile, available_profiles, load_profile
+from .records import CONFIRMED, LABELS, LEGACY_PROJECT, is_indexable, load_records, merge_records, write_jsonl
 
-DEFAULT_DATASET = "data/bugs.jsonl"
-DEFAULT_INDEX = "data/index"
+DATA_DIR = "data"  # per project: data/<project>/bugs.jsonl and data/<project>/index
+LEGACY_DATASET = "data/bugs.jsonl"  # layout before project profiles (Bitcoin Core only)
+LEGACY_INDEX = "data/index"
+DATASET_HELP = "JSONL dataset (default data/<project>/bugs.jsonl)"
+INDEX_HELP = "index directory (default data/<project>/index)"
+SEARCH_INDEX_HELP = ("index directory to retrieve from (repeatable; default: data/<project>/index of each "
+                     "--from-project)")
+FROM_PROJECT_HELP = ("retrieve historical fixes from this project (repeatable; 'all' for every project with an "
+                     "index under data/; default: the target's own project)")
+MIX_HELP = ("how to rank fixes from several projects: balanced (default) alternates between each project's own "
+            "ranking, target project first; score merges them by similarity, which favors the target's project")
 DEFAULT_RUNS = "runs"
 
 
@@ -23,14 +34,138 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _start_run(args: argparse.Namespace, command: str) -> prov.RunRecorder:
+def _default_path(project: str, name: str, legacy: str) -> str:
+    """data/<project>/<name>; Bitcoin Core falls back to the pre-profile layout if only that exists."""
+    new = Path(DATA_DIR) / project / name
+    if project == LEGACY_PROJECT and not new.exists() and Path(legacy).exists():
+        _eprint(f"note: using legacy {legacy} (move it to {new} to use the per-project layout)")
+        return legacy
+    return str(new)
+
+
+def default_dataset(project: str) -> str:
+    return _default_path(project, "bugs.jsonl", LEGACY_DATASET)
+
+
+def default_index(project: str) -> str:
+    return _default_path(project, "index", LEGACY_INDEX)
+
+
+def _fill_default_paths(args: argparse.Namespace) -> None:
+    """Dataset/index arguments left unset default to the selected project's data directory."""
+    needs = ((args.command == "mine" and args.out is None) or getattr(args, "dataset", "") is None
+             or (args.command == "index" and args.index_dir is None))
+    if not needs:
+        return
+    project = _profile(args).name
+    if args.command == "mine" and args.out is None:
+        args.out = default_dataset(project)
+    if getattr(args, "dataset", "") is None:
+        args.dataset = [default_dataset(project)] if args.command == "index" else default_dataset(project)
+    if getattr(args, "index_dir", "") is None and args.command == "index":
+        args.index_dir = default_index(project)
+
+
+def indexed_projects() -> list[str]:
+    """Projects with an index under data/ (the legacy data/index counts as Bitcoin Core's)."""
+    found = {d.parent.name for d in Path(DATA_DIR).glob("*/index") if d.is_dir()}
+    if Path(LEGACY_INDEX).is_dir():
+        found.add(LEGACY_PROJECT)
+    return sorted(found)
+
+
+@dataclass
+class RetrievalSetup:
+    retriever: object  # MultiRetriever
+    embedder: object
+    indexes: list  # [(index_dir, BugIndex)]
+    projects: tuple[str, ...]  # retrieval is restricted to these; empty: any
+    balance: tuple[str, ...] = ()  # projects whose rankings are interleaved, target first (see MultiRetriever)
+
+    def search(self, query, top_k, flt):
+        return self.retriever.search(query, top_k, flt, self.balance)
+
+    def provenance(self) -> dict:
+        """Where retrieval looked. One index keeps the original `index_dir`/`index_manifest` keys."""
+        if len(self.indexes) == 1:
+            d, idx = self.indexes[0]
+            out = {"index_dir": str(Path(d).resolve()), "index_manifest": idx.manifest()}
+        else:
+            out = {"indexes": [{"index_dir": str(Path(d).resolve()), "index_manifest": idx.manifest()}
+                               for d, idx in self.indexes]}
+        if self.balance:
+            out["balance"] = list(self.balance)
+        return out
+
+
+def _retrieval_setup(args, profile: ProjectProfile) -> RetrievalSetup:
+    """Load the indexes to search: --index-dir if given, else each --from-project's default index."""
+    from .embedding import make_embedder
+    from .index import BugIndex
+    from .retrieval import MultiRetriever, Retriever
+
+    wanted = list(dict.fromkeys(args.from_project or [profile.name]))
+    if "all" in wanted:
+        if len(wanted) > 1:
+            raise SystemExit("error: --from-project all cannot be combined with project names")
+        wanted = indexed_projects()
+        if not wanted and not args.index_dir:
+            raise SystemExit(f"error: no index under {DATA_DIR}/; build one with `index --project NAME`")
+        projects: tuple[str, ...] = ()
+    else:
+        projects = tuple(wanted)
+    dirs = list(dict.fromkeys(args.index_dir or [default_index(p) for p in wanted]))
+    for d in dirs:
+        if not Path(d).is_dir():
+            hint = ""
+            if not args.index_dir:
+                p = next(p for p in wanted if default_index(p) == d)
+                hint = f"; build it with `python -m mutant_rag index --project {p}`"
+            raise SystemExit(f"error: no index at {d}{hint}")
+    indexes = [(d, BugIndex.load(d)) for d in dirs]
+    if projects:
+        have = {p for _, idx in indexes for p in idx.manifest().get("projects", {})}
+        missing = [p for p in projects if have and p not in have]
+        if missing:
+            _eprint(f"warning: no indexed records from {', '.join(missing)} in {', '.join(dirs)}")
+    embedder = make_embedder(args.embedder or indexes[0][1].embedder_name)
+    try:
+        retriever = MultiRetriever([Retriever(idx, embedder) for _, idx in indexes])
+    except ValueError as e:
+        raise SystemExit(f"error: {e}")
+    balance: tuple[str, ...] = ()
+    if args.mix == "balanced":
+        selected = list(projects) or sorted({p for _, idx in indexes for p in idx.manifest().get("projects", {})})
+        if len(selected) > 1:
+            balance = tuple(sorted(selected, key=lambda p: p != profile.name))  # target's project first
+    return RetrievalSetup(retriever, embedder, indexes, projects, balance)
+
+
+def _profile(args: argparse.Namespace) -> ProjectProfile:
+    return load_profile(getattr(args, "project", None) or DEFAULT_PROJECT)
+
+
+def _validation_profile(args: argparse.Namespace, doc: dict) -> ProjectProfile:
+    """--project, else the profile the mutants were generated with (its file if still there), else the default."""
+    if getattr(args, "project", None):
+        return load_profile(args.project)
+    proj = (doc.get("generation") or {}).get("project") or {}
+    if proj.get("source") and Path(proj["source"]).is_file():
+        return load_profile(proj["source"])
+    return load_profile(proj.get("name") or DEFAULT_PROJECT)
+
+
+def _start_run(args: argparse.Namespace, command: str, profile: ProjectProfile | None = None) -> prov.RunRecorder:
     prov.set_seeds(args.seed)
     rec = prov.RunRecorder(args.runs_dir, command)
-    rec.save_json("run.json", {
+    run = {
         "run_id": rec.run_id, "command": command, "argv": sys.argv, "started_at": _now(),
         "args": {k: v for k, v in vars(args).items() if k != "func"}, "seed": args.seed,
         "environment": prov.environment_snapshot(),
-    })
+    }
+    if profile is not None:
+        run["project"] = profile.provenance()
+    rec.save_json("run.json", run)
     return rec
 
 
@@ -49,12 +184,17 @@ def _eprint(*a) -> None:
 def cmd_mine(args) -> int:
     from .mining import MiningConfig, MiningStats, mine
 
+    profile = _profile(args)
     cfg = MiningConfig(rev=args.rev, since=args.since, until=args.until, max_commits=args.max_commits,
                        max_candidates=args.max_candidates, min_score=args.min_score,
-                       max_files=args.max_files, max_changed_lines=args.max_changed_lines)
-    rec = _start_run(args, "mine")
+                       max_files=args.max_files if args.max_files is not None else profile.mining_max_files,
+                       max_changed_lines=(args.max_changed_lines if args.max_changed_lines is not None
+                                          else profile.mining_max_changed_lines),
+                       max_functions_per_commit=profile.mining_max_functions_per_commit,
+                       paths=list(profile.source_roots))
+    rec = _start_run(args, "mine", profile)
     stats = MiningStats()
-    mined = list(mine(args.repo, cfg, stats))
+    mined = list(mine(args.repo, cfg, stats, profile))
     out = Path(args.out)
     existing = load_records(out) if out.exists() else []
     merged = merge_records(existing, mined)
@@ -143,7 +283,7 @@ def cmd_triage(args) -> int:
     from .llm import make_client
     from .labeling import label_stats
     from .records import UNREVIEWED
-    from .triage import TRIAGE_PROMPT_VERSION, TRIAGE_SCHEMA, TRIAGE_SYSTEM, build_triage_prompt, triage
+    from .triage import TRIAGE_PROMPT_VERSION, TRIAGE_SCHEMA, build_triage_prompt, triage, triage_system_prompt
 
     records = load_records(args.dataset)
     todo = [r for r in records if r.label == UNREVIEWED and (args.redo or not r.triage_verdict)
@@ -155,12 +295,13 @@ def cmd_triage(args) -> int:
     if not todo:
         print("nothing to triage (all unreviewed records already triaged; use --redo to re-run)")
         return 0
-    rec = _start_run(args, "triage")
+    profile = _profile(args)
+    rec = _start_run(args, "triage", profile)
     cfg = _llm_config(args)
     client = make_client(cfg)
     rec.save_json("triage_meta.json", {
         "prompt_version": TRIAGE_PROMPT_VERSION, "batch_size": args.batch_size, "llm_config": cfg.to_dict(),
-        "llm_cli_version": client.version(), "system_prompt": TRIAGE_SYSTEM, "json_schema": TRIAGE_SCHEMA,
+        "llm_cli_version": client.version(), "system_prompt": triage_system_prompt(profile), "json_schema": TRIAGE_SCHEMA,
         "record_ids": [r.id for r in todo],
     })
     if args.dry_run:
@@ -183,7 +324,7 @@ def cmd_triage(args) -> int:
             status += f", {len(out.missing)} missing from response"
         print(f"[{i + 1}/{n_batches}] {status}", flush=True)
 
-    outcomes = triage(todo, client, rec.run_id, args.batch_size, on_batch=persist)
+    outcomes = triage(todo, client, rec.run_id, args.batch_size, on_batch=persist, profile=profile)
     summary = {
         "triaged": sum(len(o.applied) for o in outcomes),
         "missing": sum(len(o.missing) for o in outcomes),
@@ -218,30 +359,30 @@ def cmd_discover_tests(args) -> int:
     from .llm import LLMError, make_client
     from .target import load_target
     from .test_context import (
-        AGENT_SYSTEM_PROMPT,
-        STATIC_SYSTEM_PROMPT,
-        TEST_CONTEXT_LLM_SCHEMA,
         TEST_CONTEXT_PROMPT_VERSION,
         TEST_CONTEXT_SCHEMA_VERSION,
         build_discovery_prompt,
         discover_tests,
+        discovery_system_prompt,
         empty_line_coverage,
         gather_static_test_snippets,
         parse_lcov,
+        test_context_llm_schema,
     )
 
-    target = load_target(args.file, args.function, args.line, args.repo)
+    profile = _profile(args)
+    target = load_target(args.file, args.function, args.line, args.repo, profile=profile)
     if args.method == "agent" and target.repo is None:
         _eprint("agent test discovery requires the target file to be inside a git repository "
                 "(pass --repo or use --method static)")
         return 2
-    rec = _start_run(args, "discover_tests")
+    rec = _start_run(args, "discover_tests", profile)
     tdict = _target_metadata(target)
     rec.save_json("target.json", tdict)
 
     cfg = _llm_config(args)
     client = make_client(cfg)
-    sys_prompt = AGENT_SYSTEM_PROMPT if args.method == "agent" else STATIC_SYSTEM_PROMPT
+    sys_prompt = discovery_system_prompt(args.method, profile)
     meta = {
         "prompt_version": TEST_CONTEXT_PROMPT_VERSION,
         "method": args.method,
@@ -250,13 +391,15 @@ def cmd_discover_tests(args) -> int:
         "llm_config": cfg.to_dict(),
         "llm_cli_version": client.version(),
         "system_prompt": sys_prompt,
-        "json_schema": TEST_CONTEXT_LLM_SCHEMA,
+        "json_schema": test_context_llm_schema(profile),
         "seed": args.seed,
     }
     if args.dry_run:
         cov = parse_lcov(args.coverage, target) if args.coverage else empty_line_coverage()
-        snippets = gather_static_test_snippets(target, max_chars=args.max_static_chars) if args.method == "static" else []
-        prompt = build_discovery_prompt(target, args.method, line_coverage=cov, static_snippets=snippets)
+        snippets = (gather_static_test_snippets(target, max_chars=args.max_static_chars, profile=profile)
+                    if args.method == "static" else [])
+        prompt = build_discovery_prompt(target, args.method, line_coverage=cov, static_snippets=snippets,
+                                        profile=profile)
         rec.save_text("prompt.txt", prompt)
         if args.method == "static":
             rec.save_json("static_snippets.json", snippets)
@@ -267,7 +410,7 @@ def cmd_discover_tests(args) -> int:
 
     try:
         res = discover_tests(target, client, method=args.method, coverage_path=args.coverage,
-                             max_static_chars=args.max_static_chars)
+                             max_static_chars=args.max_static_chars, profile=profile)
     except LLMError as e:
         rec.save_json("llm_error.json", {"error": str(e), "type": type(e).__name__, "returncode": e.returncode,
                                          "stdout": e.stdout[-20000:], "stderr": e.stderr[-20000:]})
@@ -317,25 +460,23 @@ def cmd_discover_tests(args) -> int:
     return 0
 
 
-def _retrieve(args, rec: prov.RunRecorder):
-    from .embedding import make_embedder
-    from .index import BugIndex
-    from .retrieval import Query, RetrievalFilter, Retriever
+def _retrieve(args, rec: prov.RunRecorder, profile: ProjectProfile):
+    from .retrieval import Query, RetrievalFilter
     from .target import load_target
 
-    target = load_target(args.file, args.function, args.line, args.repo)
-    idx = BugIndex.load(args.index_dir)
-    embedder = make_embedder(args.embedder or idx.embedder_name)
-    retriever = Retriever(idx, embedder)
-    flt = RetrievalFilter(subsystems=args.subsystem or (), exclude_commits=args.exclude_commit or ())
+    target = load_target(args.file, args.function, args.line, args.repo, profile=profile)
+    rs = _retrieval_setup(args, profile)
+    embedder = rs.embedder
+    flt = RetrievalFilter(subsystems=args.subsystem or (), exclude_commits=args.exclude_commit or (),
+                          projects=rs.projects)
     # With --line, a target too long to embed whole is embedded around that line.
     focus_line = args.line - target.start_line if args.line else None
-    results = retriever.search(Query(target.code, target.function_name, target.subsystem, focus_line),
+    results = rs.search(Query(target.code, target.function_name, target.subsystem, focus_line),
                                args.top_k, flt)
     tdict = _target_metadata(target)
     rec.save_json("target.json", tdict)
     rec.save_json("retrieval.json", {
-        "index_dir": str(Path(args.index_dir).resolve()), "index_manifest": idx.manifest(),
+        **rs.provenance(),
         "embedder": embedder.name, "top_k": args.top_k, "filter": flt.to_dict(),
         "results": [r.to_dict() for r in results],
     })
@@ -349,8 +490,9 @@ def _print_results(results) -> None:
 
 
 def cmd_search(args) -> int:
-    rec = _start_run(args, "search")
-    _, _, results = _retrieve(args, rec)
+    profile = _profile(args)
+    rec = _start_run(args, "search", profile)
+    _, _, results = _retrieve(args, rec, profile)
     _finish_run(rec)
     if args.json:
         print(json.dumps([r.to_dict() for r in results], indent=2))
@@ -362,11 +504,12 @@ def cmd_search(args) -> int:
 
 def cmd_generate(args) -> int:
     from .llm import LLMError, make_client
-    from .generation import PROMPT_VERSION, SYSTEM_PROMPT, build_prompt, generate, mutant_schema
+    from .generation import PROMPT_VERSION, build_prompt, generate, mutant_schema, system_prompt
     from .test_context import check_target_match, load_test_context
 
-    rec = _start_run(args, "generate")
-    target, tdict, results = _retrieve(args, rec)
+    profile = _profile(args)
+    rec = _start_run(args, "generate", profile)
+    target, tdict, results = _retrieve(args, rec, profile)
     _print_results(results)
     if not results:
         _eprint("no historical bugs retrieved; is the index empty or the filter too strict?")
@@ -400,21 +543,23 @@ def cmd_generate(args) -> int:
     schema = mutant_schema(with_test_context=test_context is not None)
     gen_meta = {"prompt_version": PROMPT_VERSION, "n_mutants": args.n_mutants,
                 "max_changed_lines": args.max_changed_lines, "llm_config": cfg.to_dict(),
-                "llm_cli_version": client.version(), "system_prompt": SYSTEM_PROMPT,
-                "json_schema": schema, "seed": args.seed,
+                "llm_cli_version": client.version(), "system_prompt": system_prompt(profile),
+                "json_schema": schema, "seed": args.seed, "project": profile.provenance(),
                 "seed_note": "The agent CLIs expose no sampling seed; generation is not bit-reproducible. "
                              "The exact prompt and raw response are saved instead."}
     if tc_meta is not None:
         gen_meta["test_context"] = tc_meta
     if args.dry_run:
-        prompt = build_prompt(target, results, args.n_mutants, args.max_changed_lines, test_context=test_context)
+        prompt = build_prompt(target, results, args.n_mutants, args.max_changed_lines, test_context=test_context,
+                              profile=profile)
         rec.save_text("prompt.txt", prompt)
         rec.save_json("generation_meta.json", gen_meta)
         _finish_run(rec, dry_run=True)
         print(f"dry run: prompt saved to {rec.path('prompt.txt')}")
         return 0
     try:
-        gen = generate(target, results, client, args.n_mutants, args.max_changed_lines, test_context=test_context)
+        gen = generate(target, results, client, args.n_mutants, args.max_changed_lines, test_context=test_context,
+                       profile=profile)
     except LLMError as e:
         rec.save_json("llm_error.json", {"error": str(e), "type": type(e).__name__, "returncode": e.returncode,
                                             "stdout": e.stdout[-20000:], "stderr": e.stderr[-20000:]})
@@ -459,16 +604,15 @@ def _safe_name(s: str) -> str:
 
 
 def cmd_pr(args) -> int:
-    from .embedding import make_embedder
-    from .generation import MUTANT_SCHEMA, PROMPT_VERSION, SYSTEM_PROMPT, build_prompt, generate
+    from .generation import MUTANT_SCHEMA, PROMPT_VERSION, build_prompt, generate, system_prompt
     from .llm import LLMError, make_client
-    from .index import BugIndex
     from .pr import changed_functions, resolve_range
-    from .retrieval import Query, RetrievalFilter, Retriever
+    from .retrieval import Query, RetrievalFilter
 
-    rec = _start_run(args, "pr")
+    profile = _profile(args)
+    rec = _start_run(args, "pr", profile)
     rng = resolve_range(args.repo, args.base, args.head)
-    changes = changed_functions(rng, args.path, args.include_tests)
+    changes = changed_functions(rng, args.path, args.include_tests, profile)
     funcs = changes.functions
     print(f"diff {rng.merge_base[:12]}..{rng.head_commit[:12]} ({len(rng.commits)} commits): "
           f"{len(funcs)} changed function(s)")
@@ -487,20 +631,21 @@ def cmd_pr(args) -> int:
         print("nothing to mutate")
         return 0
 
-    idx = BugIndex.load(args.index_dir)
-    embedder = make_embedder(args.embedder or idx.embedder_name)
-    retriever = Retriever(idx, embedder)
+    rs = _retrieval_setup(args, profile)
+    embedder = rs.embedder
     # The change under test must never be its own inspiration.
     flt = RetrievalFilter(subsystems=args.subsystem or (),
-                          exclude_commits=tuple(args.exclude_commit or ()) + tuple(rng.commits))
+                          exclude_commits=tuple(args.exclude_commit or ()) + tuple(rng.commits),
+                          projects=rs.projects)
     cfg = _llm_config(args)
     client = make_client(cfg)
     gen_meta = {"prompt_version": PROMPT_VERSION, "n_mutants_per_function": args.n_mutants,
                 "max_changed_lines": args.max_changed_lines, "context_lines": args.context_lines,
                 "llm_config": cfg.to_dict(),
                 "llm_cli_version": None if args.dry_run else client.version(),
-                "system_prompt": SYSTEM_PROMPT, "json_schema": MUTANT_SCHEMA, "seed": args.seed,
-                "index_dir": str(Path(args.index_dir).resolve()), "index_manifest": idx.manifest(),
+                "system_prompt": system_prompt(profile), "json_schema": MUTANT_SCHEMA, "seed": args.seed,
+                "project": profile.provenance(),
+                **rs.provenance(),
                 "embedder": embedder.name, "top_k": args.top_k, "filter": flt.to_dict()}
     rec.save_json("generation_meta.json", gen_meta)
 
@@ -509,7 +654,7 @@ def cmd_pr(args) -> int:
         target = cf.target(rng.repo)
         sub = f"functions/{i:03d}_{_safe_name(cf.path)}_{_safe_name(target.function_name)}"
         (rec.dir / sub).mkdir(parents=True)
-        results = retriever.search(Query(target.code, target.function_name, target.subsystem), args.top_k, flt)
+        results = rs.search(Query(target.code, target.function_name, target.subsystem), args.top_k, flt)
         tdict = dict(target.to_dict(), base_commit=rng.head_commit, changed_lines=cf.changed_lines)
         entry = {"index": i, "target": tdict, "retrieval": [r.to_dict() for r in results],
                  "mutant_ids": [], "error": None, "run_subdir": sub}
@@ -524,12 +669,12 @@ def cmd_pr(args) -> int:
         if args.dry_run:
             rec.save_text(f"{sub}/prompt.txt", build_prompt(target, results, args.n_mutants, args.max_changed_lines,
                                                             changed_lines=cf.changed_lines,
-                                                            context_lines=args.context_lines))
+                                                            context_lines=args.context_lines, profile=profile))
             print(f"{label}: prompt saved")
             continue
         try:
             gen = generate(target, results, client, args.n_mutants, args.max_changed_lines,
-                           changed_lines=cf.changed_lines, context_lines=args.context_lines)
+                           changed_lines=cf.changed_lines, context_lines=args.context_lines, profile=profile)
         except LLMError as e:
             failures += 1
             entry["error"] = f"{type(e).__name__}: {e}"
@@ -592,12 +737,15 @@ def cmd_validate(args) -> int:
     if not repo:
         _eprint("no --repo given and the mutants file names no repository")
         return 2
-    cfg = ValidationConfig(build_cmd=args.build_cmd, test_cmds=args.test_cmd or [],
+    profile = _validation_profile(args, doc)
+    build_cmd = args.build_cmd if args.build_cmd is not None else profile.build_cmd
+    test_cmds = args.test_cmd if args.test_cmd is not None else list(profile.test_cmds)
+    cfg = ValidationConfig(build_cmd=build_cmd, test_cmds=test_cmds,
                            build_timeout_s=args.build_timeout, test_timeout_s=args.test_timeout, base=base,
                            worktree_mode=args.worktree_mode, worktree_root=args.worktree_root,
                            keep_worktrees=args.keep_worktrees, keep_going=args.keep_going,
                            baseline=not args.no_baseline, include_rejected=args.include_rejected)
-    rec = _start_run(args, "validate")
+    rec = _start_run(args, "validate", profile)
     mutants = doc.get("mutants", [])
     if args.mutant:
         mutants = [m for m in mutants if m["id"] in set(args.mutant)]
@@ -626,23 +774,28 @@ def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--runs-dir", default=DEFAULT_RUNS, help="where run artifacts are written")
     common.add_argument("--seed", type=int, default=prov.DEFAULT_SEED)
+    common.add_argument("--project", metavar="NAME|PATH",
+                        help=f"project profile: built-in name ({', '.join(available_profiles())}) or a .toml file "
+                             f"(default {DEFAULT_PROJECT}; validate defaults to the profile the mutants were made with)")
     sub = p.add_subparsers(dest="command", required=True)
 
     m = sub.add_parser("mine", parents=[common], help="mine candidate bug fixes from git history")
     m.add_argument("--repo", required=True)
-    m.add_argument("--out", default=DEFAULT_DATASET)
+    m.add_argument("--out", help=DATASET_HELP + "; existing records are kept")
     m.add_argument("--rev", default="HEAD")
     m.add_argument("--since")
     m.add_argument("--until")
     m.add_argument("--max-commits", type=int)
     m.add_argument("--max-candidates", type=int)
     m.add_argument("--min-score", type=float, default=2.0)
-    m.add_argument("--max-files", type=int, default=3)
-    m.add_argument("--max-changed-lines", type=int, default=60)
+    m.add_argument("--max-files", type=int, help="production files a fix may touch (default: profile, 3)")
+    m.add_argument("--max-changed-lines", type=int,
+                   help="production lines a fix may add+delete (default: profile, 60)")
     m.set_defaults(func=cmd_mine)
 
     lb = sub.add_parser("label", help="review and label mined candidates")
-    lb.add_argument("--dataset", default=DEFAULT_DATASET)
+    lb.add_argument("--project", metavar="NAME|PATH", help="project profile; picks the default --dataset")
+    lb.add_argument("--dataset", help=DATASET_HELP)
     lb.add_argument("--id", help="label one record non-interactively (id or unique prefix)")
     lb.add_argument("--set", choices=LABELS)
     lb.add_argument("--notes")
@@ -673,7 +826,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="path to the backend executable (default: claude, codex or opencode on PATH)")
 
     tr = sub.add_parser("triage", parents=[common], help="pre-classify unreviewed candidates with an LLM (claude/codex/opencode)")
-    tr.add_argument("--dataset", default=DEFAULT_DATASET)
+    tr.add_argument("--dataset", help=DATASET_HELP)
     tr.add_argument("--batch-size", type=int, default=5, help="candidates per LLM call")
     tr.add_argument("--limit", type=int, help="triage at most N records (highest heuristic score first)")
     tr.add_argument("--min-score", type=float)
@@ -684,8 +837,8 @@ def build_parser() -> argparse.ArgumentParser:
     tr.set_defaults(func=cmd_triage)
 
     ix = sub.add_parser("index", parents=[common], help="embed records and build/update the FAISS index")
-    ix.add_argument("--dataset", action="append", default=None, help=f"JSONL dataset(s) (default {DEFAULT_DATASET})")
-    ix.add_argument("--index-dir", default=DEFAULT_INDEX)
+    ix.add_argument("--dataset", action="append", default=None, help=DATASET_HELP + "; repeatable")
+    ix.add_argument("--index-dir", help=INDEX_HELP)
     ix.add_argument("--embedder", default=None, help="sentence-transformers model name, or hashing-<dim>")
     ix.add_argument("--labels", nargs="+", choices=LABELS, help=f"labels to index (default {CONFIRMED})")
     ix.add_argument("--include-unreviewed", action="store_true", help="also index unreviewed/uncertain records")
@@ -697,19 +850,21 @@ def build_parser() -> argparse.ArgumentParser:
     ix.set_defaults(func=cmd_index)
 
     def target_args(sp):
-        sp.add_argument("--file", required=True, help="C++ file containing the target function")
+        sp.add_argument("--file", required=True, help="source file containing the target function")
         sp.add_argument("--function", help="function name inside --file")
         sp.add_argument("--line", type=int, help="any line inside the target function")
         sp.add_argument("--repo", help="repository the file belongs to (default: auto-detect)")
         sp.add_argument("--top-k", type=int, default=5)
         sp.add_argument("--subsystem", action="append", help="only retrieve bugs from these subsystems")
         sp.add_argument("--exclude-commit", action="append", help="exclude bugs from this commit (prefix)")
-        sp.add_argument("--index-dir", default=DEFAULT_INDEX)
+        sp.add_argument("--from-project", action="append", metavar="NAME", help=FROM_PROJECT_HELP)
+        sp.add_argument("--mix", choices=["balanced", "score"], default="balanced", help=MIX_HELP)
+        sp.add_argument("--index-dir", action="append", help=SEARCH_INDEX_HELP)
         sp.add_argument("--embedder", help="override the embedder recorded in the index manifest")
 
     dt = sub.add_parser("discover-tests", parents=[common],
                         help="find and summarize existing tests covering a target function")
-    dt.add_argument("--file", required=True, help="C++ file containing the target function")
+    dt.add_argument("--file", required=True, help="source file containing the target function")
     dt.add_argument("--function", help="function name inside --file")
     dt.add_argument("--line", type=int, help="any line inside the target function")
     dt.add_argument("--repo", help="repository the file belongs to (default: auto-detect)")
@@ -755,7 +910,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--subsystem", action="append", help="only retrieve bugs from these subsystems")
     pr.add_argument("--exclude-commit", action="append",
                     help="exclude bugs from this commit (prefix); the PR's own commits are always excluded")
-    pr.add_argument("--index-dir", default=DEFAULT_INDEX)
+    pr.add_argument("--from-project", action="append", metavar="NAME", help=FROM_PROJECT_HELP)
+    pr.add_argument("--mix", choices=["balanced", "score"], default="balanced", help=MIX_HELP)
+    pr.add_argument("--index-dir", action="append", help=SEARCH_INDEX_HELP)
     pr.add_argument("--embedder", help="override the embedder recorded in the index manifest")
     pr.add_argument("--n-mutants", type=int, default=3, help="mutants requested per changed function")
     pr.add_argument("--max-changed-lines", type=int, default=3)
@@ -768,8 +925,10 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--input", required=True)
     v.add_argument("--repo", help="repository to validate against (default: target.repo from input)")
     v.add_argument("--base", help="commit for worktrees (default: target.base_commit from input, else HEAD)")
-    v.add_argument("--build-cmd", help="shell command run inside the worktree; {worktree} {file} {repo} expand")
-    v.add_argument("--test-cmd", action="append", help="shell test command (repeatable)")
+    v.add_argument("--build-cmd", help="shell command run inside the worktree; {worktree} {file} {repo} expand "
+                                       "(default: the project profile's build_cmd)")
+    v.add_argument("--test-cmd", action="append", help="shell test command (repeatable; default: the project "
+                                                       "profile's test_cmds)")
     v.add_argument("--build-timeout", type=float, default=3600.0)
     v.add_argument("--test-timeout", type=float, default=1800.0)
     v.add_argument("--worktree-mode", choices=["shared", "per-mutant"], default="shared")
@@ -786,13 +945,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if getattr(args, "dataset", None) is None and args.command == "index":
-        args.dataset = [DEFAULT_DATASET]
     if args.command == "index" and args.embedder is None:
         from .embedding import DEFAULT_MODEL
 
         args.embedder = DEFAULT_MODEL
     try:
+        _fill_default_paths(args)
         return args.func(args)
     except ModuleNotFoundError as e:
         _eprint(f"error: missing dependency {e.name!r} for {sys.executable}.\n"
