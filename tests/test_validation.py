@@ -90,3 +90,12 @@ def test_build_timeout_and_placeholders(repo, mutants):
 def test_bad_base_commit(repo, mutants):
     with pytest.raises(RuntimeError, match="cannot resolve"):
         Validator(repo, ValidationConfig(base="0" * 40)).run(mutants)
+
+
+def test_worktree_root_is_created(repo, mutants, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # a relative root must not resolve against the repo
+    cfg = ValidationConfig(worktree_root="missing/wt", keep_worktrees=True, baseline=False)
+    res = Validator(repo, cfg).run(mutants[:1])
+    assert res["results"][0]["status"] == "applied"
+    assert any((tmp_path / "missing" / "wt").glob("mutant_rag_wt_*/wt1"))
+    assert not (repo / "missing").exists()

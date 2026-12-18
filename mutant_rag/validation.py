@@ -124,6 +124,10 @@ def run_shell(cmd: str, cwd: Path, timeout: float, env_extra: dict[str, str],
 class WorktreeManager:
     def __init__(self, repo: Path, base: str, root: str | None, keep: bool):
         self.repo, self.base, self.keep = repo, base, keep
+        if root is not None:  # absolute, since git resolves worktree paths against the repo
+            root_dir = Path(root).expanduser().resolve()
+            root_dir.mkdir(parents=True, exist_ok=True)
+            root = str(root_dir)
         self.tmp = Path(tempfile.mkdtemp(prefix="mutant_rag_wt_", dir=root))
         self._n = 0
 
