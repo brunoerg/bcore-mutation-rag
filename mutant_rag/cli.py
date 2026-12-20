@@ -726,7 +726,7 @@ def cmd_pr(args) -> int:
 # ---- validate ---------------------------------------------------------------
 
 def cmd_validate(args) -> int:
-    from .validation import ValidationConfig, Validator
+    from .validation import BASELINE_OK, ValidationConfig, Validator
 
     doc = json.loads(Path(args.input).read_text())
     if doc.get("kind") == "pr":  # mutants were computed against the PR head
@@ -764,6 +764,10 @@ def cmd_validate(args) -> int:
     if not result["main_checkout_unchanged"]:
         _eprint("WARNING: the main checkout changed during validation (possibly by another process)")
     print(f"results -> {args.out or rec.path('validation.json')}")
+    if result["baseline"] and result["baseline"]["status"] not in BASELINE_OK:
+        _eprint(f"error: the unmutated baseline is {result['baseline']['status']}, so no mutant was run; "
+                f"see {rec.dir / 'logs' / 'baseline'}")
+        return 1
     return 0
 
 

@@ -99,3 +99,35 @@ def test_worktree_root_is_created(repo, mutants, tmp_path, monkeypatch):
     assert res["results"][0]["status"] == "applied"
     assert any((tmp_path / "missing" / "wt").glob("mutant_rag_wt_*/wt1"))
     assert not (repo / "missing").exists()
+
+
+@pytest.mark.parametrize("build, test, status", [
+    ("false", None, "compile_failed"),
+    (None, "false", "killed"),
+])
+def test_failed_baseline_skips_mutants(repo, mutants, build, test, status):
+    cfg = ValidationConfig(build_cmd=build, test_cmds=[test] if test else [])
+    res = Validator(repo, cfg).run(mutants)
+    assert res["baseline"]["status"] == status
+    assert {r["status"] for r in res["results"]} == {"skipped"}
+    assert len(res["results"]) == 4  # candidates only; the rejected mutant is still left out
+    assert all(status in r["error"] for r in res["results"])
+    assert res["summary"] == {"skipped": 4}
+
+
+def test_no_baseline_runs_mutants_anyway(repo, mutants):
+    res = Validator(repo, ValidationConfig(test_cmds=["false"], baseline=False)).run(mutants[:1])
+    assert res["baseline"] is None and res["results"][0]["status"] == "killed"
+
+
+def test_cli_validate_exits_nonzero_on_failed_baseline(repo, mutants, tmp_path, capsys):
+    import json
+
+    from mutant_rag.cli import main
+
+    doc = {"target": {"repo": str(repo)}, "mutants": mutants}
+    (tmp_path / "m.json").write_text(json.dumps(doc))
+    rc = main(["validate", "--project", "bitcoin-core", "--input", str(tmp_path / "m.json"),
+               "--build-cmd", "false", "--runs-dir", str(tmp_path / "runs")])
+    assert rc == 1
+    assert "baseline is compile_failed" in capsys.readouterr().err

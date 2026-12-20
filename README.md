@@ -405,12 +405,14 @@ under a temp directory, runs `git apply --check` and then `git apply`, and runs 
 test commands (with `{worktree}`, `{file}` and `{repo}` placeholders and `MUTANT_*` env vars). It
 then removes the worktrees and prunes. `--worktree-mode shared` (the default) reuses one worktree,
 reset between mutants, so incremental/ccache builds stay fast. `per-mutant` gives full
-isolation. A **baseline** (unmutated) build and test run is recorded first, so you can confirm
-the selected tests pass without mutations. A fingerprint of the main checkout (HEAD and
+isolation. A **baseline** (unmutated) build and test run is recorded first. If it does not build
+or its tests fail, no mutant is run: each one is marked `skipped` and `validate` exits with status 1,
+because a mutant "killed" by tests that already fail means nothing. Choose tests that pass
+without mutations, or pass `--no-baseline` to skip the check. A fingerprint of the main checkout (HEAD and
 `git status`) is compared before and after.
 
 Outcomes are `not_applicable`, `applied`, `compile_failed`, `build_timeout`, `compiled`,
-`killed`, `test_timeout`, `survived` and `error`. **`survived` is not a verdict.** A survivor
+`killed`, `test_timeout`, `survived`, `skipped` (the baseline failed) and `error`. **`survived` is not a verdict.** A survivor
 may be equivalent or simply uncovered by the selected tests, and the tool deliberately does
 not classify it as useful or non-equivalent.
 
