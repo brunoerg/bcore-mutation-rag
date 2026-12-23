@@ -57,6 +57,9 @@ def _fill_default_paths(args: argparse.Namespace) -> None:
              or (args.command == "index" and args.index_dir is None))
     if not needs:
         return
+    if args.command == "index" and args.dataset is not None:  # so index_dir is what is missing
+        args.index_dir = default_index(_dataset_project(args))
+        return
     project = _profile(args).name
     if args.command == "mine" and args.out is None:
         args.out = default_dataset(project)
@@ -64,6 +67,26 @@ def _fill_default_paths(args: argparse.Namespace) -> None:
         args.dataset = [default_dataset(project)] if args.command == "index" else default_dataset(project)
     if getattr(args, "index_dir", "") is None and args.command == "index":
         args.index_dir = default_index(project)
+
+
+def _dataset_project(args: argparse.Namespace) -> str:
+    """The project whose default index `index --dataset ...` may write.
+
+    `index` prunes every record that is not in its datasets, so writing one project's records to
+    another's index would destroy it. Anything ambiguous needs an explicit --index-dir.
+    """
+    selected = _profile(args).name if args.project else None
+    found = sorted({r.project for ds in args.dataset if Path(ds).exists() for r in load_records(ds)})
+    if not found and not all(Path(ds).exists() for ds in args.dataset):
+        return selected or DEFAULT_PROJECT  # cmd_index reports the missing dataset
+    if selected is None and len(found) == 1:
+        return found[0]
+    if selected is not None and set(found) <= {selected}:
+        return selected
+    what = f"records from {', '.join(found)}" if found else "no records"
+    wanted = f", not only from --project {selected}" if selected else ""
+    raise ValueError(f"{', '.join(args.dataset)} has {what}{wanted}; pass --index-dir to say which index to write"
+                     + ("" if found else ", or --project"))
 
 
 def indexed_projects() -> list[str]:
@@ -271,6 +294,31 @@ def cmd_index(args) -> int:
     return 0
 
 
+def _triage_profile(args, todo: list) -> tuple[ProjectProfile, list]:
+    """The profile to judge `todo` with, and the records of that project.
+
+    The prompt names one project, so without --project all records must come from the same one;
+    with it, only that project's records are triaged.
+    """
+    counts = Counter(r.project for r in todo)
+    listing = ", ".join(f"{p} ({n})" for p, n in sorted(counts.items()))
+    if args.project:
+        profile = load_profile(args.project)
+        if profile.name not in counts:
+            raise ValueError(f"no records to triage from project {profile.name} in {args.dataset}; found: {listing}")
+        if len(counts) > 1:
+            _eprint(f"note: triaging only the {profile.name} records of {args.dataset}; found: {listing}")
+        return profile, [r for r in todo if r.project == profile.name]
+    if len(counts) > 1:
+        raise ValueError(f"{args.dataset} has records from several projects: {listing}; "
+                         "pass --project to triage one of them")
+    name = next(iter(counts))
+    if name not in available_profiles():
+        raise ValueError(f"{args.dataset} has records from {name!r}, which is not a built-in project; "
+                         "pass its profile with --project path/to/profile.toml")
+    return load_profile(name), todo
+
+
 def _llm_config(args):
     from .llm import LLMConfig
     return LLMConfig(backend=args.backend, binary=args.llm_bin, model=args.model, timeout_s=args.timeout,
@@ -289,13 +337,13 @@ def cmd_triage(args) -> int:
     todo = [r for r in records if r.label == UNREVIEWED and (args.redo or not r.triage_verdict)
             and (args.min_score is None or r.candidate_score >= args.min_score)
             and (args.subsystem is None or r.subsystem == args.subsystem)]
-    todo.sort(key=lambda r: -r.candidate_score)
-    if args.limit:
-        todo = todo[:args.limit]
     if not todo:
         print("nothing to triage (all unreviewed records already triaged; use --redo to re-run)")
         return 0
-    profile = _profile(args)
+    profile, todo = _triage_profile(args, todo)
+    todo.sort(key=lambda r: -r.candidate_score)
+    if args.limit:
+        todo = todo[:args.limit]
     rec = _start_run(args, "triage", profile)
     cfg = _llm_config(args)
     client = make_client(cfg)
@@ -336,7 +384,8 @@ def cmd_triage(args) -> int:
     print(json.dumps(summary))
     print(json.dumps(label_stats(args.dataset)["triage"]))
     print(f"next: python -m mutant_rag label --dataset {args.dataset} --triage-queue uncertain   "
-          f"| index with --triage-min-confidence 0.8")
+          f"| python -m mutant_rag index --project {args.project or profile.name} --dataset {args.dataset} "
+          f"--triage-min-confidence 0.8")
     return 1 if summary["failed_batches"] == len(outcomes) else 0
 
 

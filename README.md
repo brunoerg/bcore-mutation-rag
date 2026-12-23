@@ -214,6 +214,10 @@ python -m mutant_rag index --project secp256k1                          # -> dat
 
 Each project keeps its data under `data/<project>/`: `bugs.jsonl` is the default for `mine --out`
 and for `--dataset`, and `index/` is the default for `--index-dir`. Explicit paths always win.
+With an explicit `--dataset`, `index` and `triage` take the project from its records when
+`--project` is not given. `index` refuses to pick a default index if the records are from several
+projects or don't match `--project`; pass `--index-dir` for those. `triage` judges one project at a
+time: on a mixed dataset, `--project` selects whose records to triage.
 For `bitcoin-core`, the pre-profile layout (`data/bugs.jsonl`, `data/index`) is still used when
 only it exists, with a note asking you to move it.
 
