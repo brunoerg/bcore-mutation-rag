@@ -116,10 +116,35 @@ def local_id(record_id: str) -> str:
 
 
 def find_by_id(records: Iterable[BugRecord], ref: str) -> list[BugRecord]:
-    """Exact id (full or project-less), else a unique prefix of either (`label --id 1a2b3c`)."""
+    """Exact id, else exact project-less id, else prefix of either (`label --id 1a2b3c`).
+
+    The exact project-less match comes before prefixes, so `sha:path:Check` still selects its
+    record when `sha:path:CheckBlock` also exists.
+    """
     records = list(records)
-    exact = [r for r in records if r.id == ref or r.local_id == ref]
-    return exact or [r for r in records if r.id.startswith(ref) or r.local_id.startswith(ref)]
+    return ([r for r in records if r.id == ref]
+            or [r for r in records if r.local_id == ref]
+            or [r for r in records if r.id.startswith(ref) or r.local_id.startswith(ref)])
+
+
+def resolve_id(cited: str, ids: Iterable[str]) -> str:
+    """Map an id an LLM cited to one of `ids` (full `project:sha:path:function` ids).
+
+    Models often drop the project, shorten the id to the commit prefix, or give only the
+    function. Tried in order, each needing exactly one hit: the exact id, the exact project-less
+    id, then a prefix (7+ chars) of either or a `:`-suffix such as the function name. Otherwise
+    the citation is returned unchanged, so callers can report it as unknown.
+    """
+    cited = cited.strip().strip("`")
+    ids = list(ids)
+    if not cited or cited in ids:
+        return cited
+    for hits in ([k for k in ids if local_id(k) == cited],
+                 [k for k in ids if (len(cited) >= 7 and (k.startswith(cited) or local_id(k).startswith(cited)))
+                  or k.endswith(":" + cited)]):
+        if hits:
+            return hits[0] if len(hits) == 1 else cited
+    return cited
 
 
 def read_jsonl(path: str | Path) -> Iterator[BugRecord]:

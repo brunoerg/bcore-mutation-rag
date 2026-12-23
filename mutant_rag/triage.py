@@ -21,7 +21,7 @@ from typing import Callable, Iterable
 
 from .llm import CLIClient, LLMError
 from .profile import ProjectProfile, default_profile
-from .records import TRIAGE_VERDICTS, BugRecord
+from .records import TRIAGE_VERDICTS, BugRecord, resolve_id
 
 TRIAGE_PROMPT_VERSION = 1
 MAX_DIFF_CHARS = 4000
@@ -118,14 +118,10 @@ class BatchOutcome:
 
 def apply_results(batch: list[BugRecord], results: list[dict], model: str, run_id: str) -> tuple[list[str], list[str]]:
     by_id = {r.id: r for r in batch}
-    # Also accept project-less ids (`sha:path:function`) when unambiguous within the batch.
-    by_local: dict[str, BugRecord | None] = {}
-    for r in batch:
-        by_local[r.local_id] = None if r.local_id in by_local else r
     applied = []
     for res in results:
-        rid = str(res.get("id", "")).strip()
-        r = by_id.get(rid) or by_local.get(rid)
+        # Models may drop the project namespace or shorten the id; resolve within this batch.
+        r = by_id.get(resolve_id(str(res.get("id", "")), by_id))
         if r is None or res.get("verdict") not in TRIAGE_VERDICTS or r.id in applied:
             continue  # unknown/duplicate ids or invalid verdicts are ignored
         r.triage_verdict = res["verdict"]

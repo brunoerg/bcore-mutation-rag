@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 
 from .llm import CLIClient
 from .profile import ProfileError, ProjectProfile, default_profile, load_profile
-from .records import local_id
+from .records import resolve_id
 from .retrieval import RetrievedBug
 from .target import Target
 from .test_context import DEFAULT_MAX_PROMPT_CHARS, format_test_context_prompt
@@ -251,22 +251,8 @@ def _changed_lines(old: str, new: str) -> int:
 
 
 def resolve_bug_id(cited: str, known: dict[str, str]) -> str:
-    """Map a cited ID to a retrieved record ID.
-
-    Weaker models often shorten `project:sha:path:function` to the commit
-    prefix, or drop the project or the path. Accept a citation that is a
-    prefix of exactly one known ID (with or without its project), or equals
-    the function suffix of exactly one; otherwise keep it as-is so it is
-    reported in `unknown_bug_ids`.
-    """
-    cited = cited.strip().strip("`")
-    if cited in known:
-        return cited
-    if not cited:
-        return cited
-    hits = [k for k in known
-            if (len(cited) >= 7 and (k.startswith(cited) or local_id(k).startswith(cited))) or k.endswith(":" + cited)]
-    return hits[0] if len(hits) == 1 else cited
+    """Map a cited ID to a retrieved record ID (see `records.resolve_id`)."""
+    return resolve_id(cited, known)
 
 
 def _touches(region_lines: range, allowed: set[int], context_lines: int) -> bool:

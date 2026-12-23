@@ -43,6 +43,13 @@ def test_apply_results_ignores_bad_entries(unreviewed):
     assert b.triage_verdict == ""
 
 
+def test_apply_results_accepts_ids_without_project_or_shortened(unreviewed):
+    a, b, c = unreviewed[:3]
+    applied, missing = apply_results(
+        [a, b, c], [{**verdict(a), "id": a.local_id}, {**verdict(b), "id": b.commit_sha[:12]}], "m", "run1")
+    assert applied == [a.id, b.id] and missing == [c.id]
+
+
 def test_triage_batches_and_survives_failed_batch(unreviewed, fake_claude, monkeypatch):
     calls = []
 

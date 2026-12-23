@@ -1,5 +1,6 @@
 """Records belong to a project: namespaced ids, legacy upgrade, per-project data paths."""
 
+import copy
 import json
 
 import pytest
@@ -164,3 +165,15 @@ def test_bitcoin_core_falls_back_to_the_legacy_layout(tmp_path, monkeypatch, cap
     (tmp_path / "data" / "bitcoin-core").mkdir()
     (tmp_path / "data" / "bitcoin-core" / "bugs.jsonl").write_text("")
     assert parse(["triage"]).dataset == "data/bitcoin-core/bugs.jsonl"
+
+
+def test_exact_project_less_id_beats_a_longer_prefix(records):
+    a, b = copy.deepcopy(records[0]), copy.deepcopy(records[0])
+    a.function_name, b.function_name = "Check", "CheckBlock"
+    a.id = f"bitcoin-core:{a.commit_sha[:12]}:{a.file_path}:Check"
+    b.id = f"bitcoin-core:{b.commit_sha[:12]}:{b.file_path}:CheckBlock"
+    assert find_by_id([a, b], a.local_id) == [a]
+    assert find_by_id([a, b], a.local_id[:10]) == [a, b]  # a bare prefix is still ambiguous
+    known = {a.id: a.commit_sha, b.id: b.commit_sha}
+    assert resolve_bug_id(a.local_id, known) == a.id
+    assert resolve_bug_id(b.local_id, known) == b.id
