@@ -26,8 +26,9 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
-from .functions import find_functions, short_name
+from .functions import SourceFunction, find_functions, short_name
 from .llm import CLIClient
 from .profile import ProjectProfile, default_profile
 from .target import Target
@@ -183,11 +184,6 @@ def empty_line_coverage() -> dict:
 
 # ---- Static test gathering --------------------------------------------------
 
-def _symbol_name(function_name: str) -> str:
-    """Plain identifier for grepping call sites (`Ex.Peer.handle/2` -> `handle`, `A::b` -> `b`)."""
-    return re.sub(r"/\d+$", "", short_name(function_name))
-
-
 def _classify_test_kind(relpath: str, profile: ProjectProfile | None = None) -> str:
     return (profile or default_profile()).test_kind(relpath)
 
@@ -215,7 +211,7 @@ def _grep_files(repo: Path, relpaths: list[str], symbol: str) -> dict[str, list[
     """Return {relpath: [1-based line numbers]} where `symbol` occurs as a word."""
     if not symbol or not relpaths:
         return {}
-    pat = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")
+    pat = re.compile(rf"(?<!\w){re.escape(symbol)}(?!\w)")  # not \b: Elixir names may end in ? or !
     hits: dict[str, list[int]] = {}
     for rel in relpaths:
         fp = repo / rel
@@ -233,32 +229,55 @@ def _grep_files(repo: Path, relpaths: list[str], symbol: str) -> dict[str, list[
     return hits
 
 
-def _find_direct_callers(repo: Path, prod_files: list[str], target: Target, symbol: str,
-                         max_callers: int = 8, profile: ProjectProfile | None = None) -> list[str]:
-    """Find a few enclosing function names in production code that call `symbol`."""
-    profile = profile or default_profile()
-    call_hits = _grep_files(repo, prod_files, symbol)
-    callers: list[str] = []
-    seen = {symbol, target.function_name}
-    for rel, lines in call_hits.items():
-        try:
-            text = (repo / rel).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        funcs = find_functions(text, profile.extractor)
-        for ln in lines:
-            if rel == target.repo_relpath and target.start_line <= ln <= target.end_line:
-                continue
-            fn = next((f for f in funcs if f.start_line <= ln <= f.end_line and not f.test), None)
-            if fn is None:
-                continue
-            cand = _symbol_name(fn.name)
-            if cand not in seen and len(cand) >= 4:
-                seen.add(cand)
-                callers.append(cand)
-                if len(callers) >= max_callers:
-                    return callers
-    return callers
+def _call_name(function_name: str) -> str:
+    """The name as call sites write it: `CTxMemPool::check` -> `check`, `Ex.Peer.handle/2` -> `handle`."""
+    return re.sub(r"/\d+$", "", short_name(function_name))
+
+
+class _ProductionCode:
+    """Where a symbol occurs in the functions of production files, inline test code included."""
+
+    def __init__(self, repo: Path, files: list[str], target: Target, profile: ProjectProfile):
+        self.repo, self.target, self.cfg = repo, target, profile.extractor
+        # The target's own file first: it is the likeliest place for callers and inline tests.
+        self.files = sorted(files, key=lambda f: f != target.repo_relpath)
+        self._functions: dict[str, list[SourceFunction]] = {}
+
+    def _functions_of(self, rel: str) -> list[SourceFunction]:
+        if rel not in self._functions:
+            text = (self.repo / rel).read_text(encoding="utf-8", errors="replace")
+            self._functions[rel] = find_functions(text, self.cfg)
+        return self._functions[rel]
+
+    def uses(self, symbol: str) -> Iterator[tuple[str, int, SourceFunction]]:
+        """(path, line, enclosing function) of every occurrence outside the target itself."""
+        for rel, lines in _grep_files(self.repo, self.files, symbol).items():
+            for ln in lines:
+                if rel == self.target.repo_relpath and self.target.start_line <= ln <= self.target.end_line:
+                    continue
+                f = next((f for f in self._functions_of(rel) if f.start_line <= ln <= f.end_line), None)
+                if f is not None:
+                    yield rel, ln, f
+
+    def callers(self, symbol: str, max_callers: int = 8) -> list[str]:
+        """A few names of production functions that use `symbol`."""
+        out: list[str] = []
+        for _rel, _ln, f in self.uses(symbol):
+            name = _call_name(f.name)
+            if not f.test and name != symbol and name not in out and len(name) >= 4:
+                out.append(name)
+                if len(out) >= max_callers:
+                    break
+        return out
+
+    def inline_tests(self, symbol: str) -> dict[str, list[int]]:
+        """{path: lines} where test code inside production files (Rust's `#[cfg(test)]`) uses `symbol`."""
+        hits: dict[str, list[int]] = {}
+        if self.cfg.backend == "tree-sitter":  # the C/C++ extractor marks no test code
+            for rel, ln, f in self.uses(symbol):
+                if f.test:
+                    hits.setdefault(rel, []).append(ln)
+        return hits
 
 
 def _extract_windows(text: str, hit_lines: list[int], radius: int = 15, max_windows: int = 4) -> list[tuple[int, int, str]]:
@@ -285,25 +304,29 @@ def gather_static_test_snippets(target: Target, max_chars: int = DEFAULT_MAX_STA
         return []
     profile = profile or default_profile()
     repo = target.repo
-    symbol = _symbol_name(target.function_name)
+    symbol = _call_name(target.function_name)
     all_files = _list_repo_files(repo)
     test_files = [f for f in all_files if profile.is_test_path(f)]
-    prod_files = [f for f in all_files if not profile.is_test_path(f) and profile.is_source(f)]
+    production = _ProductionCode(repo, [f for f in all_files if not profile.is_test_path(f) and profile.is_source(f)],
+                                 target, profile)
 
     candidates: list[tuple[int, str, str, list[int]]] = []  # (priority, relpath, reason, hit_lines)
     seen_files: set[str] = set()
 
-    # 1. Direct symbol references in test files.
-    for rel, lns in sorted(_grep_files(repo, test_files, symbol).items()):
-        candidates.append((0, rel, f"references `{symbol}` directly", lns))
-        seen_files.add(rel)
+    def add_tests(name: str, prio: int, reason: str) -> None:
+        inline = production.inline_tests(name)
+        hits = [(rel, lns, f"inline tests: {reason}") for rel, lns in inline.items()]
+        hits += [(rel, lns, reason) for rel, lns in sorted(_grep_files(repo, test_files, name).items())]
+        for rel, lns, why in sorted(hits, key=lambda h: h[0] != target.repo_relpath):  # own inline tests first
+            if rel not in seen_files:
+                candidates.append((prio, rel, why, lns))
+                seen_files.add(rel)
 
-    # 2. References to direct production callers in test files.
-    callers = _find_direct_callers(repo, prod_files, target, symbol, profile=profile)
-    for caller in callers:
-        for rel, lns in sorted(_grep_files(repo, [f for f in test_files if f not in seen_files], caller).items()):
-            candidates.append((1, rel, f"references caller `{caller}`", lns))
-            seen_files.add(rel)
+    # 1. Direct symbol references in tests.
+    add_tests(symbol, 0, f"references `{symbol}` directly")
+    # 2. References to direct production callers in tests.
+    for caller in production.callers(symbol):
+        add_tests(caller, 1, f"references caller `{caller}`")
 
     # 3. Subsystem / filename-stem matching test files as a fallback (top lines).
     stem = Path(target.repo_relpath).stem.lower()
@@ -333,7 +356,7 @@ def gather_static_test_snippets(target: Target, max_chars: int = DEFAULT_MAX_STA
                 excerpt = excerpt[: max(0, budget - 20)] + "\n... (truncated)"
             snippets.append({
                 "path": rel,
-                "kind": profile.test_kind(rel),
+                "kind": profile.test_kind(rel) if profile.is_test_path(rel) else "unit",  # inline tests
                 "match_reason": reason,
                 "lines": f"{s}-{e}",
                 "excerpt": excerpt,
