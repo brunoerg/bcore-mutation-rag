@@ -170,8 +170,24 @@ class ProjectProfile:
 
 # ---- loading ----------------------------------------------------------------
 
-def _tuple(v) -> tuple:
-    return tuple(tuple(x) if isinstance(x, list) else x for x in (v or ()))
+def _string(v) -> str:
+    if not isinstance(v, str):
+        raise ProfileError(f"must be a string, not {v!r}")
+    return v
+
+
+def _strings(v) -> tuple[str, ...]:
+    # A plain string would otherwise be split into characters.
+    if not isinstance(v, (list, tuple)) or not all(isinstance(x, str) for x in v):
+        raise ProfileError(f"must be a list of strings, not {v!r}")
+    return tuple(v)
+
+
+def _pairs(v) -> tuple[tuple[str, str], ...]:
+    if not isinstance(v, (list, tuple)) or not all(
+            isinstance(x, (list, tuple)) and len(x) == 2 and all(isinstance(y, str) for y in x) for x in v):
+        raise ProfileError(f"must be a list of [string, string] pairs, not {v!r}")
+    return tuple((a, b) for a, b in v)
 
 
 def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> ProjectProfile:
@@ -181,25 +197,31 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
                 ("sources", "subsystems", "extractor", "mining", "generation", "tests", "validation")}
     kw: dict = {}
 
-    def take(section: str, key: str, dest: str, conv=lambda x: x):
+    def convert(name: str, value, conv):
+        try:
+            return conv(value)
+        except ProfileError as e:
+            raise ProfileError(f"{name} in {source or 'profile'} {e}") from None
+
+    def take(section: str, key: str, dest: str, conv=_string):
         if key in sections[section]:
-            kw[dest] = conv(sections[section].pop(key))
+            kw[dest] = convert(f"{section}.{key}", sections[section].pop(key), conv)
 
     for key in ("name", "display_name", "language", "code_fence"):
         if key in d:
-            kw[key] = d.pop(key)
-    take("sources", "extensions", "source_extensions", _tuple)
-    take("sources", "roots", "source_roots", _tuple)
-    take("sources", "vendored", "vendored_prefixes", _tuple)
-    take("sources", "non_production", "non_production_prefixes", _tuple)
-    take("sources", "non_production_patterns", "non_production_patterns", _tuple)
-    take("subsystems", "rules", "subsystem_rules", _tuple)
+            kw[key] = convert(key, d.pop(key), _string)
+    take("sources", "extensions", "source_extensions", _strings)
+    take("sources", "roots", "source_roots", _strings)
+    take("sources", "vendored", "vendored_prefixes", _strings)
+    take("sources", "non_production", "non_production_prefixes", _strings)
+    take("sources", "non_production_patterns", "non_production_patterns", _strings)
+    take("subsystems", "rules", "subsystem_rules", _pairs)
     take("subsystems", "default", "default_subsystem")
-    take("subsystems", "dir_roots", "subsystem_dir_roots", _tuple)
+    take("subsystems", "dir_roots", "subsystem_dir_roots", _strings)
     take("subsystems", "aliases", "subsystem_aliases", lambda a: tuple(sorted((a or {}).items())))
     ex = sections["extractor"]
     kw["extractor"] = ExtractorConfig(
-        annotation_macros=frozenset(ex.pop("annotation_macros", ())),
+        annotation_macros=frozenset(convert("extractor.annotation_macros", ex.pop("annotation_macros", ()), _strings)),
         body_macros=tuple(sorted((ex.pop("body_macros", None) or {}).items())),
         backend=ex.pop("backend", "heuristic"),
         grammar=ex.pop("grammar", ""),
@@ -223,13 +245,13 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
     take("generation", "statement_terminator", "statement_terminator")
     take("generation", "fault_examples", "fault_examples")
     take("tests", "path_pattern", "test_path_pattern")
-    take("tests", "extensions", "test_extensions", _tuple)
-    take("tests", "kinds", "test_kinds", _tuple)
-    take("tests", "locations", "test_locations", _tuple)
+    take("tests", "extensions", "test_extensions", _strings)
+    take("tests", "kinds", "test_kinds", _pairs)
+    take("tests", "locations", "test_locations", _strings)
     take("tests", "assertion_examples", "assertion_examples")
     take("tests", "cmd_examples", "test_cmd_examples")
     take("validation", "build_cmd", "build_cmd")
-    take("validation", "test_cmds", "test_cmds", _tuple)
+    take("validation", "test_cmds", "test_cmds", _strings)
 
     leftovers = [k for k in d] + [f"{s}.{k}" for s, sec in sections.items() for k in sec]
     if leftovers:

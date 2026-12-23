@@ -362,3 +362,31 @@ def test_mining_detects_tests_outside_source_roots(make_repo):
            "Fix bug in f")
     (rec,) = mining.mine(repo, mining.MiningConfig(), profile=prof)
     assert any("tests" in r for r in rec.candidate_reasons)
+
+
+
+
+@pytest.mark.parametrize("section, key, value, msg", [
+    ("validation", "test_cmds", "mix test", "must be a list of strings, not 'mix test'"),
+    ("validation", "build_cmd", ["make"], "must be a string"),
+    ("sources", "extensions", ".rs", "must be a list of strings"),
+    ("sources", "roots", ["src/", 1], "must be a list of strings"),
+    ("extractor", "annotation_macros", "GUARDED_BY", "must be a list of strings"),
+    ("subsystems", "rules", ["ab"], "must be a list of \\[string, string\\] pairs"),
+    ("tests", "kinds", [["unit"]], "must be a list of \\[string, string\\] pairs"),
+])
+def test_values_of_the_wrong_type_are_rejected(section, key, value, msg):
+    with pytest.raises(ProfileError, match=f"{section}.{key} in profile {msg}"):
+        profile_from_dict({"name": "x", section: {key: value}})
+
+
+def test_validate_without_the_generation_profile(tmp_path, capsys):
+    doc = {"generation": {"project": {"name": "mylib", "source": str(tmp_path / "gone.toml")}}}
+    base = ["validate", "--input", "x.json", "--test-cmd", "true"]
+    assert _validation_profile(build_parser().parse_args([*base, "--build-cmd", "true"]), doc) is None
+    assert "warning: cannot load the profile" in capsys.readouterr().err
+    with pytest.raises(ProfileError, match="pass --project, or both --build-cmd and --test-cmd"):
+        _validation_profile(build_parser().parse_args(base), doc)
+    # The same when the file is still there but no longer loads.
+    (tmp_path / "gone.toml").write_text('name = "mylib"\ncolour = "red"\n')
+    assert _validation_profile(build_parser().parse_args([*base, "--build-cmd", "true"]), doc) is None

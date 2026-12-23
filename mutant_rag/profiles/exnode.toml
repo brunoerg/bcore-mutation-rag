@@ -61,6 +61,16 @@ assertion_examples = "`assert`, `refute`, `assert_raise`, `assert_receive`, patt
 cmd_examples = "mix test test/exnode/p2p/peer_test.exs, mix test --only <tag>"
 
 [validation]
-# The NIFs build against libbitcoinkernel from a Bitcoin Core checkout (see the Makefile's CORE_DIR).
-build_cmd = "mix compile"
+# A fresh worktree has none of the ignored directories the build needs, so they come from the main
+# checkout ({repo}): deps/ and the compiled test dependencies are copied (building RocksDB takes
+# long), without exnode's own modules; vendor/bitcoin, which the NIFs link against and some tests
+# read, is only read and so linked. Compiling for the test environment is what `mix test` reuses.
+build_cmd = """
+if [ ! -e deps ] && [ -d "{repo}/deps" ]; then cp -Rp "{repo}/deps" deps || exit 1; fi
+if [ ! -e _build/test ] && [ -d "{repo}/_build/test" ]; then
+  mkdir -p _build && cp -Rp "{repo}/_build/test" _build/test && rm -rf _build/test/lib/exnode || exit 1
+fi
+if [ ! -e vendor/bitcoin ]; then mkdir -p vendor && ln -s "{repo}/vendor/bitcoin" vendor/bitcoin || exit 1; fi
+MIX_ENV=test mix do deps.get + compile
+"""
 test_cmds = ["mix test"]

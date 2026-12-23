@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import provenance as prov
 from .llm import BACKENDS
-from .profile import DEFAULT_PROJECT, ProjectProfile, available_profiles, load_profile
+from .profile import DEFAULT_PROJECT, ProfileError, ProjectProfile, available_profiles, load_profile
 from .records import CONFIRMED, LABELS, LEGACY_PROJECT, is_indexable, load_records, merge_records, write_jsonl
 
 DATA_DIR = "data"  # per project: data/<project>/bugs.jsonl and data/<project>/index
@@ -168,14 +168,25 @@ def _profile(args: argparse.Namespace) -> ProjectProfile:
     return load_profile(getattr(args, "project", None) or DEFAULT_PROJECT)
 
 
-def _validation_profile(args: argparse.Namespace, doc: dict) -> ProjectProfile:
-    """--project, else the profile the mutants were generated with (its file if still there), else the default."""
+def _validation_profile(args: argparse.Namespace, doc: dict) -> ProjectProfile | None:
+    """--project, else the profile the mutants were generated with (its file if still there), else the default.
+
+    Validation only takes default commands from it, so a recorded profile that can no longer be
+    loaded is no obstacle (None) when both commands are given.
+    """
     if getattr(args, "project", None):
         return load_profile(args.project)
     proj = (doc.get("generation") or {}).get("project") or {}
-    if proj.get("source") and Path(proj["source"]).is_file():
-        return load_profile(proj["source"])
-    return load_profile(proj.get("name") or DEFAULT_PROJECT)
+    try:
+        if proj.get("source") and Path(proj["source"]).is_file():
+            return load_profile(proj["source"])
+        return load_profile(proj.get("name") or DEFAULT_PROJECT)
+    except ProfileError as e:
+        problem = f"cannot load the profile the mutants were generated with ({proj.get('source') or proj['name']}): {e}"
+        if args.build_cmd is None or args.test_cmd is None:
+            raise ProfileError(f"{problem}; pass --project, or both --build-cmd and --test-cmd") from None
+        _eprint(f"warning: {problem}")
+        return None
 
 
 def _start_run(args: argparse.Namespace, command: str, profile: ProjectProfile | None = None) -> prov.RunRecorder:
@@ -787,8 +798,8 @@ def cmd_validate(args) -> int:
         _eprint("no --repo given and the mutants file names no repository")
         return 2
     profile = _validation_profile(args, doc)
-    build_cmd = args.build_cmd if args.build_cmd is not None else profile.build_cmd
-    test_cmds = args.test_cmd if args.test_cmd is not None else list(profile.test_cmds)
+    build_cmd = args.build_cmd if args.build_cmd is not None or profile is None else profile.build_cmd
+    test_cmds = args.test_cmd if args.test_cmd is not None or profile is None else list(profile.test_cmds)
     cfg = ValidationConfig(build_cmd=build_cmd, test_cmds=test_cmds,
                            build_timeout_s=args.build_timeout, test_timeout_s=args.test_timeout, base=base,
                            worktree_mode=args.worktree_mode, worktree_root=args.worktree_root,

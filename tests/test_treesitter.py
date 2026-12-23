@@ -364,3 +364,63 @@ mod inner {
     assert got == {"prod": False, "tokio_test": True, "case": True, "test_utils": False, "not_test": False,
                    "maybe_test": False, "only_test": True, "inner::helper": True}
     assert all(f.test for f in find_functions("#![cfg(test)]\nfn a() {}\nmod m { fn b() {} }\n", RUST))
+
+
+def test_elixir_defimpl_for_a_list_spanning_lines():
+    src = "defimpl P, for: [\n  A,\n  B\n] do\n  def f(x), do: x\nend\n"
+    assert [n for n, *_ in names(src, ELIXIR)] == ["P.[A, B].f/1"]
+    assert function_by_name(src, "f", ELIXIR).name == function_by_name(src, "f/1", ELIXIR).name == "P.[A, B].f/1"
+    assert short_name("P.[\n  A\n].f/1") == "f/1"
+
+
+EXUNIT_SRC = """\
+defmodule Ex.PeerTest do
+  use ExUnit.Case
+
+  setup do
+    :ok
+  end
+
+  defp helper(x), do: x
+
+  test "handles v1.2/3 peers", %{a: a} do
+    assert helper(a) == 1
+  end
+
+  describe "handle/2" do
+    test "drops" do
+      assert true
+    end
+
+    property "never raises" do
+      check all x <- integer(), do: assert x
+    end
+  end
+
+  test "not implemented yet"
+end
+"""
+
+
+def test_exunit_tests_are_functions_marked_as_test_code():
+    assert names(EXUNIT_SRC, ELIXIR) == [
+        ("Ex.PeerTest.helper/1", 8, 8, False),
+        ('Ex.PeerTest.test "handles v1.2/3 peers"', 10, 12, True),
+        ('Ex.PeerTest.test "handle/2 drops"', 15, 17, True),
+        ('Ex.PeerTest.property "handle/2 never raises"', 19, 21, True),
+    ]
+
+
+def test_pr_include_tests_mutates_exunit_tests(make_repo):
+    from mutant_rag.pr import changed_functions, path_selected, resolve_range
+
+    path, p = "test/ex/peer_test.exs", load_profile("exnode")
+    repo = make_repo({path: EXUNIT_SRC, "lib/ex.ex": "defmodule Ex do\nend\n"})
+    commit(repo, {path: EXUNIT_SRC.replace("== 1", "== 2")}, "change a test")
+    rng = resolve_range(repo, "HEAD~1", "HEAD")
+    assert changed_functions(rng, profile=p).functions == []
+    changed = changed_functions(rng, include_tests=True, profile=p)
+    assert [f.function.name for f in changed.functions] == ['Ex.PeerTest.test "handles v1.2/3 peers"']
+    assert not path_selected("mix.exs", None, True, p)
+    # Test files in a language the extractor cannot read stay out.
+    assert not path_selected("test/functional/wallet_basic.py", None, True, load_profile("bitcoin-core"))

@@ -17,7 +17,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .functions import SourceFunction, find_functions
+from .functions import SourceFunction, can_parse, find_functions
 from .profile import ProjectProfile, default_profile
 from .target import Target
 
@@ -109,8 +109,10 @@ def path_selected(path: str, patterns: list[str] | None, include_tests: bool,
         return False
     if profile.is_production(path):
         return True
-    # Tests/benches/fuzz targets only when asked for; vendored subtrees never.
-    return include_tests and profile.is_source(path) and not profile.is_vendored(path)
+    # Tests/benches/fuzz targets only when asked for; vendored subtrees never. Test files may have
+    # their own suffix (Elixir's .exs), or be in a language the extractor does not read (.py).
+    return (include_tests and not profile.is_vendored(path)
+            and (profile.is_source(path) or (profile.is_test_path(path) and can_parse(path, profile.extractor))))
 
 
 @dataclass

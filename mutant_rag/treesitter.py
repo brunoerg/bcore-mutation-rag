@@ -186,6 +186,7 @@ def _rust_defs(root) -> Iterator[_Def]:
 
 _ELIXIR_DEFS = {"def", "defp", "defmacro", "defmacrop", "defn", "defnp"}
 _ELIXIR_MODULES = {"defmodule", "defprotocol"}
+_ELIXIR_TESTS = {"test", "property"}  # ExUnit and StreamData; both may sit in a `describe` block
 _ELIXIR_GENERATORS = {"for", "if", "unless", "Enum.each"}
 
 
@@ -242,11 +243,12 @@ def _elixir_module_name(node, enclosing: str = "") -> str:
             name += "." + target_type
         elif enclosing:  # inline `defimpl Proto do ... end` inside `defmodule M` targets `M`
             name += "." + enclosing
-    return name.replace("__MODULE__.", "")
+    name = re.sub(r"\s+", " ", name)  # a `for: [A, B]` list may span lines
+    return name.replace("[ ", "[").replace(" ]", "]").replace("__MODULE__.", "")
 
 
 def _elixir_defs(root) -> Iterator[_Def]:
-    def visit(container, module: str):
+    def visit(container, module: str, describe: str = ""):
         last: _Def | None = None  # clauses of one function are reported as one definition
         for c in container.named_children:
             if c.type == "comment" or (c.type == "unary_operator" and _text(c).startswith("@")):
@@ -273,12 +275,18 @@ def _elixir_defs(root) -> Iterator[_Def]:
             if target in _ELIXIR_MODULES | {"defimpl"}:
                 inner = _elixir_module_name(c, module)
                 yield from visit(block, f"{module}.{inner}" if module and target != "defimpl" else inner)
+            elif module and target in _ELIXIR_TESTS and _call_args(c):
+                # test "name", ctx do ... end -> Ex.PeerTest.test "describe name"
+                title = _text(_call_args(c)[0]).strip('"')
+                yield _Def(f'{module}.{target} "{describe}{title}"', c.start_byte, c.end_byte, True)
+            elif module and target == "describe" and _call_args(c):
+                yield from visit(block, module, _text(_call_args(c)[0]).strip('"') + " ")
             elif module and target in _ELIXIR_GENERATORS:
                 # Module-level `for x <- xs do defp f(...) ... end`: definitions generated at compile time.
-                yield from visit(block, module)
+                yield from visit(block, module, describe)
                 for e in block.named_children:
                     if e.type == "else_block":
-                        yield from visit(e, module)
+                        yield from visit(e, module, describe)
         if last is not None:
             yield last
 

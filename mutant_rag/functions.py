@@ -67,6 +67,18 @@ def find_functions(src: str, cfg: ExtractorConfig | None = None) -> list[SourceF
     return cpp.find_functions(src, cfg)
 
 
+_PARSED_SUFFIXES = {
+    "heuristic": (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".ipp"),
+    "rust": (".rs",),
+    "elixir": (".ex", ".exs"),
+}
+
+
+def can_parse(path: str, cfg: ExtractorConfig) -> bool:
+    """Whether `path` is in the extractor's language, going by its suffix."""
+    return path.endswith(_PARSED_SUFFIXES.get(cfg.grammar if cfg.backend == "tree-sitter" else cfg.backend, ()))
+
+
 def lex(src: str, cfg: ExtractorConfig | None = None) -> list[tuple[int, int, bool]]:
     """Comments and string/char literals of `src`, in order, as (start, end, is_comment) offsets."""
     cfg = cfg if cfg is not None else _default_config()
@@ -89,7 +101,7 @@ def function_at_line(src: str, line: int, cfg: ExtractorConfig | None = None) ->
 def short_name(name: str) -> str:
     """The unqualified name: `CTxMemPool::check` -> `check`, `Ex.Peer.handle/2` -> `handle/2`."""
     name = name.rsplit("::", 1)[-1]
-    m = re.fullmatch(r"(.*?)(/\d+)?", name)  # Elixir arity; leaves C++'s `operator/` alone
+    m = re.fullmatch(r"(.*?)(/\d+)?", name, re.S)  # Elixir arity; leaves C++'s `operator/` alone
     return m.group(1).rsplit(".", 1)[-1] + (m.group(2) or "")
 
 
