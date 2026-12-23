@@ -151,14 +151,14 @@ def test_exnode_build_takes_ignored_directories_from_the_main_checkout(make_repo
     from mutant_rag.profile import load_profile
 
     repo = make_repo({"mix.exs": "", ".gitignore": "/deps/\n/_build/\n/vendor/\n"}, name="my exnode")
-    for f in ("deps/jason/mix.exs", "_build/test/lib/jason/x", "_build/test/lib/exnode/x", "vendor/bitcoin/x"):
+    for f in ("deps/jason/mix.exs", "_build/test/lib/jason/x", "_build/test/lib/exnode/x", "_build/dev/lib/jason/x", "vendor/bitcoin/x"):
         (repo / f).parent.mkdir(parents=True, exist_ok=True)
         (repo / f).write_text("main")
     fake = tmp_path / "bin" / "mix"
     fake.parent.mkdir()
     # Fails unless everything is in place; writes into the copies, which must not reach the main checkout.
     fake.write_text("#!/bin/bash\nset -e\n[ \"$MIX_ENV\" = test ]\ntest ! -e _build/test/lib/exnode/x\n"
-                    "test -f vendor/bitcoin/x\necho wt > deps/jason/mix.exs\necho wt > _build/test/lib/jason/x\n")
+                    "test -f vendor/bitcoin/x\ntest -f _build/dev/lib/jason/x\necho wt > deps/jason/mix.exs\necho wt > _build/test/lib/jason/x\n")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(fake.parent), prepend=":")
     res = Validator(repo, ValidationConfig(build_cmd=load_profile("exnode").build_cmd)).run([])

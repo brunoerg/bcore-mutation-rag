@@ -62,15 +62,17 @@ cmd_examples = "mix test test/exnode/p2p/peer_test.exs, mix test --only <tag>"
 
 [validation]
 # A fresh worktree has none of the ignored directories the build needs, so they come from the main
-# checkout ({repo}): deps/ and the compiled test dependencies are copied (building RocksDB takes
-# long), without exnode's own modules; vendor/bitcoin, which the NIFs link against and some tests
-# read, is only read and so linked. Compiling for the test environment is what `mix test` reuses.
+# checkout ({repo}): deps/ and the compiled dependencies are copied (building RocksDB takes long;
+# some tests also compile the dev environment), without exnode's own modules; vendor/bitcoin, which
+# the NIFs link against and some tests read, is only read and so linked. Compiling for the test environment is what `mix test` reuses.
 build_cmd = """
 if [ ! -e deps ] && [ -d "{repo}/deps" ]; then cp -Rp "{repo}/deps" deps || exit 1; fi
-if [ ! -e _build/test ] && [ -d "{repo}/_build/test" ]; then
-  mkdir -p _build && cp -Rp "{repo}/_build/test" _build/test && rm -rf _build/test/lib/exnode || exit 1
-fi
+if [ ! -e _build ] && [ -d "{repo}/_build" ]; then cp -Rp "{repo}/_build" _build && rm -rf _build/*/lib/exnode || exit 1; fi
 if [ ! -e vendor/bitcoin ]; then mkdir -p vendor && ln -s "{repo}/vendor/bitcoin" vendor/bitcoin || exit 1; fi
 MIX_ENV=test mix do deps.get + compile
 """
-test_cmds = ["mix test"]
+# The CLI tests expect `--max-connections 999999` to exceed the file descriptor limit; where that is
+# higher (some shells and agents raise it) the node starts instead and the tests time out.
+# Disk-heavy tests can exceed ExUnit's 60 s limit, and limits of their own, when many run at once.
+# The whole suite takes about 20 minutes; pass --test-cmd to run only the tests that matter.
+test_cmds = ["ulimit -n 10240; mix test --timeout 300000 --max-cases 4"]
