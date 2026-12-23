@@ -4,6 +4,7 @@ import pytest
 
 from mutant_rag.labeling import interactive_review, label_stats, set_label
 from mutant_rag.mining import MiningConfig, MiningStats, is_production_source, mine, score_message
+from mutant_rag.profile import load_profile
 from mutant_rag.records import CONFIRMED, REJECTED, UNREVIEWED, load_records, write_jsonl
 
 from .conftest import git
@@ -65,3 +66,40 @@ def test_set_label_errors(tmp_path, records):
         set_label(p, "nope", CONFIRMED)
     with pytest.raises(ValueError, match="ambiguous"):
         set_label(p, "5e5e", CONFIRMED)
+
+
+# ---- pairing old and new functions ----
+
+def mined(make_repo, path, old, new, project):
+    repo = make_repo({path: old})
+    (repo / path).write_text(new)
+    git(repo, "commit", "-qam", "Fix crash bug")
+    return [(r.function_name, r.buggy_code, r.fixed_code)
+            for r in mine(repo, MiningConfig(), profile=load_profile(project))]
+
+
+def test_added_trait_method_is_not_paired_with_another_types(make_repo):
+    b = "impl Display for B {\n    fn fmt(&self) -> u8 { 2 }\n}\n"
+    a = "impl Display for A {\n    fn fmt(&self) -> u8 { 9 }\n}\n"
+    assert mined(make_repo, "units/src/a.rs", b, b + "\n" + a, "rust-bitcoin") == []
+
+
+def test_added_elixir_arity_is_not_paired_with_the_other(make_repo):
+    old = "defmodule M do\n  def go(a) do\n    a\n  end\nend\n"
+    new = "defmodule M do\n  def go(a) do\n    a\n  end\n\n  def go(a, b) do\n    a + b\n  end\nend\n"
+    assert mined(make_repo, "lib/m.ex", old, new, "exnode") == []
+
+
+F_INT = "int F(int a)\n{\n    return a;\n}\n"
+F_STR = "int F(std::string s)\n{\n    return s.size();\n}\n"
+
+
+@pytest.mark.parametrize("new", [F_INT + F_STR, F_INT + "\n" + F_STR, F_STR + "\n" + F_INT])
+def test_added_cpp_overload_is_not_paired_with_the_old_one(make_repo, new):
+    assert mined(make_repo, "src/a.cpp", F_INT, new, "bitcoin-core") == []
+
+
+def test_fixed_overload_is_paired_with_its_own_old_version(make_repo):
+    fixed = F_STR.replace("s.size()", "s.size() - 1")
+    assert (mined(make_repo, "src/a.cpp", F_INT + "\n" + F_STR, F_INT + "\n" + fixed, "bitcoin-core")
+            == [("F", F_STR.rstrip(), fixed.rstrip())])

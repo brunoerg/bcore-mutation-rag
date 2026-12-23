@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from .functions import ExtractorConfig, find_functions
+from .functions import ExtractorConfig, SourceFunction, find_functions
 from .profile import ProjectProfile, default_profile
 from .records import BugRecord, make_record_id
 
@@ -149,6 +149,21 @@ def function_diff(buggy: str, fixed: str, path: str) -> str:
     ))
 
 
+def _changed_versions(name: str, old_funcs: list[SourceFunction], old_src: str,
+                      new_funcs: list[SourceFunction], new_src: str) -> tuple[list, list]:
+    """The old and new definitions called exactly `name` that have no identical twin on the other side.
+
+    Only the full name counts: `fmt`, `new` or `handle/1` vs `handle/2` name unrelated functions.
+    Overloads share even the full name, and one the commit left alone is not the old version of
+    one it added.
+    """
+    old = [f for f in old_funcs if f.name == name and not f.test]
+    new = [f for f in new_funcs if f.name == name and not f.test]
+    old_texts, new_texts = {f.text(old_src) for f in old}, {f.text(new_src) for f in new}
+    return ([f for f in old if f.text(old_src) not in new_texts],
+            [f for f in new if f.text(new_src) not in old_texts])
+
+
 def extract_function_pairs(repo: Path, commit: CommitInfo, path: str,
                            extractor: ExtractorConfig | None = None) -> list[tuple[str, str, str]]:
     """Return (function_name, buggy_code, fixed_code) for functions changed in `path`."""
@@ -164,9 +179,6 @@ def extract_function_pairs(repo: Path, commit: CommitInfo, path: str,
     def at_line(funcs, line: int):
         return next((f for f in funcs if f.start_line <= line <= f.end_line), None)
 
-    def by_exact_name(funcs, name: str):
-        return next((f for f in funcs if f.name == name and not f.test), None)
-
     # name -> [old function, new function]; positions from the hunks are preferred
     # over name lookup so that overloads are paired correctly.
     found: dict[str, list] = {}
@@ -180,13 +192,12 @@ def extract_function_pairs(repo: Path, commit: CommitInfo, path: str,
                 slot[side] = slot[side] or f
     pairs = []
     for name, (fo, fn) in found.items():
-        fo = fo or by_exact_name(old_funcs, name)
-        fn = fn or by_exact_name(new_funcs, name)
-        if fo is None or fn is None:
-            continue  # function added or removed by the commit
-        buggy, fixed = fo.text(old_src), fn.text(new_src)
-        if buggy != fixed:
-            pairs.append((name, buggy, fixed))
+        old, new = _changed_versions(name, old_funcs, old_src, new_funcs, new_src)
+        if not old or not new:
+            continue  # function added or removed by the commit, or not changed at all
+        fo = fo if fo in old else old[0]
+        fn = fn if fn in new else new[0]
+        pairs.append((name, fo.text(old_src), fn.text(new_src)))
     return pairs
 
 

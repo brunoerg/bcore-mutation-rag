@@ -137,7 +137,8 @@ A commit becomes a candidate only if **all** of these hold:
   scripted-diff, move-only, …). A bare "fix" is worth only +1.
 * It is not a merge commit, and it touches ≤ 3 production C++ files with ≤ 60 changed lines.
   Vendored subtrees (leveldb, secp256k1, …), tests and benches don't count as bug locations.
-* The change maps to ≤ 3 functions that exist both before and after the commit.
+* The change maps to ≤ 3 functions that exist both before and after the commit, matched by full
+  name. An overload the commit adds is not paired with one it left unchanged.
 
 The score and the matched reasons are stored per record (`candidate_score`,
 `candidate_reasons`), so the heuristic itself can be audited. Mined records are stored as
