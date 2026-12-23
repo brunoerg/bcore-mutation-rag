@@ -41,41 +41,69 @@ def _squash(s: str) -> str:
 
 # ---- Rust ------------------------------------------------------------------------------------
 
-# `#[test]`, `#[tokio::test]`, `#[bench]`, `#[cfg(test)]`, `#[cfg(all(test, feature = "x"))]`, and
-# Kani proof harnesses (`#[kani::proof]`, `#[cfg(kani)]`); not `#[cfg(not(test))]`,
-# `#[cfg(all(feature = "std", not(test)))]`, or `#[cfg(feature = "test-utils")]`.
-_RUST_TEST_DIRECT_ATTR = re.compile(r"(?:\w+::)*(?:test|bench)|(?:\w+::)*kani::proof")
-_RUST_CFG_ATTR = re.compile(r"cfg\s*\((.*)\)$")
-_RUST_NOT_CALL = re.compile(r"\bnot\s*\(")
+# Test harness attributes, with or without arguments: `#[test]`, `#[tokio::test(flavor = "x")]`,
+# `#[test_case(1)]`, `#[rstest]`, `#[bench]`, Kani proof harnesses (`#[kani::proof]`).
+_RUST_TEST_FN_ATTR = re.compile(r"(?:\w+::)*(?:test|test_case|rstest|bench)(?:\(.*\))?|(?:\w+::)*kani::proof\w*(?:\(.*\))?",
+                                re.S)
+_CFG_TOKEN = re.compile(r'\s*(?:("(?:\\.|[^"\\])*")|(\w+)|([(),=]))')
 
 
-def _strip_not_predicates(s: str) -> str:
-    """Remove `not(...)` sub-expressions (with balanced parens) from a Rust `cfg(...)` body."""
-    out, i = [], 0
-    while m := _RUST_NOT_CALL.search(s, i):
-        out.append(s[i:m.start()])
-        j, depth = m.end(), 1
-        while j < len(s) and depth > 0:
-            depth += (s[j] == "(") - (s[j] == ")")
-            j += 1
-        i = j
-    out.append(s[i:])
-    return "".join(out)
+def _cfg_implies_test(pred: str) -> bool:
+    """Whether code under `cfg(pred)` is compiled only for tests (`test`) or Kani (`kani`).
 
+    `test`, `all(.., test, ..)` and `any(test, kani)` do; `not(test)`, `feature = "test-utils"`
+    and `any(test, feature = "x")` do not. An unparsable predicate counts as production.
+    """
+    toks, pos = [], 0
+    while pos < len(pred.rstrip()):
+        m = _CFG_TOKEN.match(pred, pos)
+        if not m:
+            return False
+        toks.append(m.group(m.lastindex) if m.group(1) is None else '"')
+        pos = m.end()
+    i = 0
 
-def _is_rust_test_attr(attr: str) -> bool:
-    attr = attr.strip()
-    if _RUST_TEST_DIRECT_ATTR.fullmatch(attr):
-        return True
-    m = _RUST_CFG_ATTR.fullmatch(attr)
-    if not m:
+    def parse() -> bool:
+        nonlocal i
+        if i >= len(toks) or not re.fullmatch(r"\w+", toks[i]):
+            raise ValueError
+        name = toks[i]
+        i += 1
+        if i < len(toks) and toks[i] == "=":
+            i += 2  # key = "value": a feature or target predicate, never test-only
+            return False
+        if i < len(toks) and toks[i] == "(":
+            i += 1
+            args = []
+            while toks[i] != ")":
+                args.append(parse())
+                if toks[i] == ",":
+                    i += 1
+            i += 1
+            if name == "all":
+                return any(args)
+            if name == "any":
+                return bool(args) and all(args)
+            return False  # not(...) or unknown
+        return name in ("test", "kani")
+
+    try:
+        result = parse()
+        return result and i == len(toks)
+    except (ValueError, IndexError):
         return False
-    # Strip quoted strings (so `feature = "test-utils"` doesn't match) and `not(...)` predicates.
-    body = re.sub(r'"(?:\\.|[^"\\])*"', '""', m.group(1))
-    return re.search(r"\b(?:test|kani)\b", _strip_not_predicates(body)) is not None
+
+
+def _rust_is_test_attr(attr: str) -> bool:
+    """`attr` is the text inside `#[...]` or `#![...]`."""
+    if _RUST_TEST_FN_ATTR.fullmatch(attr):
+        return True
+    m = re.fullmatch(r"cfg\s*\((.*)\)", attr, re.S)
+    return bool(m) and _cfg_implies_test(m.group(1))
 
 
 def _rust_attr_body(node) -> str:
+    """The text inside `#[...]` or `#![...]`."""
     return re.sub(r"^#!?\[|\]$", "", _squash(_text(node))).strip()
 
 
@@ -113,18 +141,17 @@ def _rust_macro_body(node):
 
 def _rust_defs(root) -> Iterator[_Def]:
     def visit(node, scope: list[str], test: bool, shift: int = 0):
+        # `#![cfg(test)]` at the top of a file or module body marks all of it as test code.
+        test = test or any(c.type == "inner_attribute_item" and _rust_is_test_attr(_rust_attr_body(c))
+                           for c in node.named_children)
         attrs: list[str] = []
         for c in node.named_children:
-            if c.type == "inner_attribute_item":
-                if _is_rust_test_attr(_rust_attr_body(c)):
-                    test = True
-                continue
             if c.type == "attribute_item":
                 attrs.append(_rust_attr_body(c))
                 continue
-            if c.type in ("line_comment", "block_comment"):
+            if c.type in ("line_comment", "block_comment", "inner_attribute_item"):
                 continue
-            is_test = test or any(_is_rust_test_attr(a) for a in attrs)
+            is_test = test or any(_rust_is_test_attr(a) for a in attrs)
             attrs = []
             body = c.child_by_field_name("body")
             if c.type == "function_item":

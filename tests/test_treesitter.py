@@ -338,3 +338,29 @@ def test_static_test_snippets_for_elixir_names_and_callers(make_repo):
     snippets = gather_static_test_snippets(target, profile=ex_profile)
     paths = [s["path"] for s in snippets]
     assert paths[:2] == ["test/exnode/net_test.exs", "test/exnode/peer_test.exs"]
+
+
+def test_rust_test_attributes_and_cfg_predicates():
+    src = """\
+fn prod() {}
+#[tokio::test(flavor = "multi_thread")]
+async fn tokio_test() {}
+#[test_case(1, 2)]
+fn case(a: u8, b: u8) {}
+#[cfg(feature = "test-utils")]
+fn test_utils() {}
+#[cfg(all(not(test), feature = "std"))]
+fn not_test() {}
+#[cfg(any(test, feature = "x"))]
+fn maybe_test() {}
+#[cfg(all(test, feature = "x"))]
+fn only_test() {}
+mod inner {
+    #![cfg(test)]
+    fn helper() {}
+}
+"""
+    got = {f.name: f.test for f in find_functions(src, RUST)}
+    assert got == {"prod": False, "tokio_test": True, "case": True, "test_utils": False, "not_test": False,
+                   "maybe_test": False, "only_test": True, "inner::helper": True}
+    assert all(f.test for f in find_functions("#![cfg(test)]\nfn a() {}\nmod m { fn b() {} }\n", RUST))
