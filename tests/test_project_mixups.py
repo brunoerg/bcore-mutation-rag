@@ -37,6 +37,11 @@ def indexed(project):
     return {e.record.id for e in BugIndex.load(f"data/{project}/index").entries.values()}
 
 
+def index_run():
+    run = max(Path("runs").glob("*_index_*"), key=lambda d: d.stat().st_mtime_ns)
+    return json.loads((run / "run.json").read_text())
+
+
 # ---- index ------------------------------------------------------------------
 
 def test_index_writes_to_the_index_of_the_datasets_project(data):
@@ -44,6 +49,7 @@ def test_index_writes_to_the_index_of_the_datasets_project(data):
     assert main([*INDEX, "--dataset", SECP, "--include-unreviewed"]) == 0
     assert indexed("bitcoin-core") == before == {r.id for r in data}
     assert indexed("secp256k1") == {r.id for r in load_records(SECP)}
+    assert index_run()["project"]["name"] == "secp256k1"
 
 
 @pytest.mark.parametrize("argv, message", [
@@ -64,6 +70,7 @@ def test_index_refuses_to_guess_an_index(data, capsys, argv, message):
 def test_index_dir_still_allows_any_mix_and_missing_datasets_are_reported(data, capsys):
     assert main([*INDEX, "--dataset", "mixed.jsonl", "--index-dir", "ix", "--include-unreviewed"]) == 0
     assert len(BugIndex.load("ix")) == 5
+    assert "project" not in index_run()
     assert main([*INDEX, "--dataset", "nope.jsonl"]) == 1
     assert "dataset not found: nope.jsonl" in capsys.readouterr().err
 

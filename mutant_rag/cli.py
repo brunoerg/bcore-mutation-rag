@@ -283,11 +283,19 @@ def cmd_index(args) -> int:
     if args.include_unreviewed:
         labels |= set(LABELS) - {"rejected"}
     tmc = args.triage_min_confidence
-    records = [r for ds in args.dataset for r in load_records(ds) if is_indexable(r, labels, tmc)]
+    loaded = [r for ds in args.dataset for r in load_records(ds)]
+    records = [r for r in loaded if is_indexable(r, labels, tmc)]
     via_triage = sorted(r.id for r in records if r.label not in labels)
     if args.rebuild and Path(args.index_dir).exists():
         shutil.rmtree(args.index_dir)
-    rec = _start_run(args, "index", _profile(args))
+    # Without --project the run belongs to the records' project, like the default index directory.
+    found = {r.project for r in loaded}
+    if args.project or not found:
+        profile = _profile(args)
+    else:  # none to record for a mix, or for a project whose profile is a file we were not given
+        name = found.pop()
+        profile = load_profile(name) if not found and name in available_profiles() else None
+    rec = _start_run(args, "index", profile)
     embedder = make_embedder(args.embedder)
     idx = BugIndex.load_or_create(args.index_dir, embedder)
     stats = idx.upsert(records, embedder)
