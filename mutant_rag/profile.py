@@ -91,6 +91,8 @@ class ProjectProfile:
     do_not_mutate: str = ""
     # Calls whose statements only log; changes confined to them are rejected as `logging_only`.
     logging_call_pattern: str = r"(?<![\w.>:])(?:std::)?(?:printf|fprintf|puts)\s*\("
+    # What ends a logging statement written without parentheses (`Logger.debug "x"`): ";" or "\n".
+    statement_terminator: str = ";"
     # Examples of realistic faults, as listed in the generation prompt's requirement 6.
     fault_examples: str = ("boundary conditions, missing checks, wrong operator, wrong variable, "
                            "missing lock, incorrect state update, integer overflow")
@@ -218,6 +220,7 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
     take("mining", "max_functions_per_commit", "mining_max_functions_per_commit", int)
     take("generation", "do_not_mutate", "do_not_mutate")
     take("generation", "logging_call_pattern", "logging_call_pattern")
+    take("generation", "statement_terminator", "statement_terminator")
     take("generation", "fault_examples", "fault_examples")
     take("tests", "path_pattern", "test_path_pattern")
     take("tests", "extensions", "test_extensions", _tuple)
@@ -236,6 +239,8 @@ def profile_from_dict(d: dict, *, source: str = "", sha256: str = "") -> Project
     if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", kw["name"]):
         raise ProfileError(f"profile name {kw['name']!r} must be lower-case letters, digits, '.', '_' or '-' "
                            "(it is used in record ids and data directory names)")
+    if kw.get("statement_terminator", ";") not in (";", "\n"):
+        raise ProfileError(f"statement_terminator in {source or 'profile'} must be \";\" or \"\\n\"")
     for pat in [kw.get("logging_call_pattern"), kw.get("test_path_pattern"),
                 *kw.get("non_production_patterns", ()), *(p for _, p in kw.get("test_kinds", ())),
                 *(r.pattern for r in kw.get("extra_score_rules", ()))]:

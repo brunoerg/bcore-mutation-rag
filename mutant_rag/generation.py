@@ -14,6 +14,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, field
 
+from .functions import ExtractorConfig, lex
 from .llm import CLIClient
 from .profile import ProfileError, ProjectProfile, default_profile, load_profile
 from .records import resolve_id
@@ -268,8 +269,14 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
     `context_lines` from every changed line is rejected as `outside_pr_diff`.
     """
     profile = profile or default_profile()
-    log_pattern = profile.logging_call_pattern
-    hash_comments = profile.code_fence == "elixir"
+
+    def norm(code: str) -> str:
+        return _normalize_ws(code, profile.extractor)
+
+    def strip(code: str) -> str:
+        return strip_logging(code, profile.logging_call_pattern, extractor=profile.extractor,
+                             terminator=profile.statement_terminator)
+
     allowed = set(changed_lines or ())
     known = {ex.record.id: ex.record.commit_sha for ex in examples}
     seen_patches: set[str] = set()
@@ -300,12 +307,9 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
             m.patch = make_unified_diff(target.file_text, new_file, target.repo_relpath)
             if not m.patch or new_func == func:
                 m.status, m.reject_reason = "rejected", "no_change"
-            elif _normalize_ws(new_func, hash_comments=hash_comments) == _normalize_ws(func, hash_comments=hash_comments):
+            elif norm(new_func) == norm(func):
                 m.status, m.reject_reason = "rejected", "whitespace_only"
-            elif (_normalize_ws(strip_logging(new_func, log_pattern, hash_comments=hash_comments),
-                                hash_comments=hash_comments)
-                  == _normalize_ws(strip_logging(func, log_pattern, hash_comments=hash_comments),
-                                   hash_comments=hash_comments)):
+            elif norm(strip(new_func)) == norm(strip(func)):
                 m.status, m.reject_reason = "rejected", "logging_only"
             elif m.changed_lines > max_changed_lines:
                 m.status, m.reject_reason = "rejected", f"not_localized ({m.changed_lines} lines changed)"
@@ -330,132 +334,100 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
 # Statements whose only effect is log/console output (the call pattern comes from the project
 # profile). Tests rarely assert on these, so mutants confined to them survive without telling us
 # anything about test quality.
-_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 _STREAM_RE = re.compile(r"\bstd::(?:cout|cerr|clog)\b")
+_MASKED = "\0"
 
 
-def _skip_literal(s: str, i: int) -> int:
-    """i points at a quote; return the index just past the closing quote."""
-    start, q, i = i, s[i], i + 1
-    while i < len(s) and s[i] != q:
-        if q == "'" and s[i] == "\n":  # Rust lifetime ('a) or unmatched single quote, not a char literal
-            return start + 1
-        i += 2 if s[i] == "\\" else 1
-    if i >= len(s):
-        return start + 1 if q == "'" else len(s)
-    return i + 1
+def _strip_comments(code: str, extractor: ExtractorConfig | None = None) -> tuple[str, str]:
+    """`code` without comments, and a copy of that with every literal masked out (same offsets)."""
+    text, mask, pos = [], [], 0
+    for start, end, is_comment in lex(code, extractor):
+        text.append(code[pos:start])
+        mask.append(code[pos:start])
+        if not is_comment:
+            text.append(code[start:end])
+            mask.append(_MASKED * (end - start))
+        pos = end
+    return "".join(text + [code[pos:]]), "".join(mask + [code[pos:]])
 
 
-def _strip_comments(code: str, hash_comments: bool = False) -> str:
-    if not hash_comments:
-        return _COMMENT_RE.sub("", code)
-    out, i = [], 0
-    while i < len(code):
-        c = code[i]
-        if c == '"':
-            j = _skip_literal(code, i)
-            out.append(code[i:j])
-            i = j
-        elif c == "#":
-            j = code.find("\n", i)
-            if j == -1:
-                break
-            i = j
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
-def _statement_end(s: str, i: int, paren_depth: int) -> int:
-    """Scan from i to the end of a ';'-terminated statement (e.g. `std::cout << ...;`), skipping literals."""
-    depth = paren_depth
-    while i < len(s):
-        c = s[i]
-        if c in "\"'":
-            i = _skip_literal(s, i)
-            continue
-        if c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth < 0:  # unbalanced: stop here rather than eat the enclosing code
-                return i
-        elif c == ";" and depth <= 0:
-            return i + 1
-        i += 1
-    return i
-
-
-def _call_end(s: str, i: int, consumed_open_paren: bool) -> int:
-    """Scan from the end of a logging call match to the end of that call (and optional trailing ';')."""
-    if not consumed_open_paren:
-        j = i
-        while j < len(s) and s[j] in " \t":
-            j += 1
-        if j < len(s) and s[j] == "(":
-            i = j + 1
-            consumed_open_paren = True
-    if consumed_open_paren:
-        depth = 1
-        while i < len(s) and depth > 0:
-            c = s[i]
-            if c in "\"'":
-                i = _skip_literal(s, i)
-                continue
-            if c == "(":
-                depth += 1
-            elif c == ")":
-                depth -= 1
-            i += 1
-        j = i
-        while j < len(s) and s[j] in " \t":
-            j += 1
-        return j + 1 if j < len(s) and s[j] == ";" else i
-    # Parens-free call (e.g. Elixir `Logger.info "msg"`): consume until end of line at bracket depth 0.
+def _close_bracket(mask: str, i: int) -> int | None:
+    """Index of the first unbalanced closing bracket at or after i."""
     depth = 0
-    while i < len(s):
-        c = s[i]
-        if c in "\"'":
-            i = _skip_literal(s, i)
-            continue
+    for j in range(i, len(mask)):
+        if mask[j] in "([{":
+            depth += 1
+        elif mask[j] in ")]}":
+            if depth == 0:
+                return j
+            depth -= 1
+    return None
+
+
+def _statement_end(mask: str, i: int, terminator: str) -> int:
+    """End of the statement that continues at i, for log output that is not a parenthesized call
+    (`std::cout << x;`, Elixir's `Logger.debug "x"`).
+
+    It ends at a `;` (included), at a newline if that is the terminator (not included), or where
+    the enclosing bracket closes; none of them counts inside nested brackets.
+    """
+    depth = 0
+    for j in range(i, len(mask)):
+        c = mask[j]
         if c in "([{":
             depth += 1
         elif c in ")]}":
             if depth == 0:
-                return i
+                return j
             depth -= 1
-        elif c == "\n" and depth == 0:
-            return i
-        i += 1
-    return i
+        elif depth == 0 and c == ";":
+            return j + 1
+        elif depth == 0 and c == terminator:
+            return j
+    return len(mask)
 
 
-def strip_logging(code: str, log_call_pattern: str | None = None, *, hash_comments: bool = False) -> str:
-    """Remove logging/printing statements so changes confined to them compare equal."""
-    pat = log_call_pattern if log_call_pattern is not None else default_profile().logging_call_pattern
-    log_call_re = re.compile(pat) if pat else None
-    code = _strip_comments(code, hash_comments=hash_comments)
-    out, i = [], 0
-    while True:
-        m1 = log_call_re.search(code, i) if log_call_re is not None else None
-        m2 = _STREAM_RE.search(code, i)
-        m = min((x for x in (m1, m2) if x), key=lambda x: x.start(), default=None)
-        if m is None:
-            out.append(code[i:])
-            return "".join(out)
-        out.append(code[i:m.start()])
-        if m.re is log_call_re:
-            end = _call_end(code, m.end(), m.group(0).endswith("("))
-            i = max(end, m.start() + 1)  # guard against zero-width patterns
+_CALL_OPEN = re.compile(r"[ \t]*\(")
+_CALL_TERMINATOR = re.compile(r"\s*;")
+
+
+def strip_logging(code: str, log_call_pattern: str | None = None, *,
+                  extractor: ExtractorConfig | None = None, terminator: str = ";") -> str:
+    """Remove logging/printing statements so changes confined to them compare equal.
+
+    Of a call with parentheses only the call itself (and a `;` right after it) is removed: what
+    follows may be real code, such as the next `match` arm or an `else:` on the same line.
+    """
+    if log_call_pattern is None:
+        log_call_pattern = default_profile().logging_call_pattern
+    log_call_re = re.compile(log_call_pattern or r"(?!)")  # an empty pattern: the project logs nothing
+    code, mask = _strip_comments(code, extractor)
+    calls = [(m.start(), m.end(), r is log_call_re) for r in (log_call_re, _STREAM_RE) for m in r.finditer(code)
+             if mask[m.start():m.start() + 1] != _MASKED]
+    out, pos = [], 0
+    for start, end, is_call in sorted(calls):
+        if start < pos:
+            continue  # inside the statement just removed
+        opened = is_call and mask[end - 1] == "("
+        if is_call and not opened and (m := _CALL_OPEN.match(mask, end)):
+            opened, end = True, m.end()
+        if opened:
+            close = _close_bracket(mask, end)
+            if close is None or mask[close] != ")":
+                continue  # unbalanced: keep it rather than eat the code after it
+            m = _CALL_TERMINATOR.match(mask, close + 1)
+            stop = m.end() if m else close + 1
         else:
-            i = _statement_end(code, m.end(), 0)
+            stop = _statement_end(mask, end, terminator)
+        out.append(code[pos:start])
+        pos = stop
+    out.append(code[pos:])
+    return "".join(out)
 
 
-def _normalize_ws(s: str, *, hash_comments: bool = False) -> str:
+def _normalize_ws(s: str, extractor: ExtractorConfig | None = None) -> str:
     # Remove comments and collapse whitespace: catches comment/whitespace-only "mutants".
-    s = _strip_comments(s, hash_comments=hash_comments)
-    return re.sub(r"\s+", "", s)
+    return re.sub(r"\s+", "", _strip_comments(s, extractor)[0])
 
 
 @dataclass

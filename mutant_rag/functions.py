@@ -67,6 +67,18 @@ def find_functions(src: str, cfg: ExtractorConfig | None = None) -> list[SourceF
     return cpp.find_functions(src, cfg)
 
 
+def lex(src: str, cfg: ExtractorConfig | None = None) -> list[tuple[int, int, bool]]:
+    """Comments and string/char literals of `src`, in order, as (start, end, is_comment) offsets."""
+    cfg = cfg if cfg is not None else _default_config()
+    if cfg.backend == "tree-sitter":
+        from . import treesitter
+
+        return treesitter.lex(src, cfg.grammar)
+    from . import cpp
+
+    return cpp.lex(src)
+
+
 def function_at_line(src: str, line: int, cfg: ExtractorConfig | None = None) -> SourceFunction | None:
     for f in find_functions(src, cfg):
         if f.start_line <= line <= f.end_line:

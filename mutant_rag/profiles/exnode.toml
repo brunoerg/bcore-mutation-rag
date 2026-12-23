@@ -39,7 +39,10 @@ do_not_mutate = """
    Do NOT mutate Logger calls, `@doc`/`@moduledoc`/`@spec` attributes, or `:telemetry` events: \
 they do not change what the node computes.
 """
-logging_call_pattern = '\bLogger\.(?:debug|info|notice|warning|warn|error|critical)\b|\bIO\.(?:puts|inspect)\('
+# Elixir statements end at the newline.
+statement_terminator = "\n"
+# Not IO.inspect: it returns its argument, so what it wraps is program logic.
+logging_call_pattern = '\bLogger\.(?:debug|info|notice|warning|warn|error|critical)\b|\bIO\.puts\('
 fault_examples = """\
 wrong pattern or guard, missing or reordered function clause, inverted condition, off-by-one in \
 binary sizes or ranges, wrong default, wrong tuple tag or atom, swallowed {:error, _}, wrong \

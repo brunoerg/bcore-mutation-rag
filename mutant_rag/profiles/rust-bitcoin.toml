@@ -53,7 +53,8 @@ do_not_mutate = """
 comments, or `unreachable!()` arms. Do not make changes the compiler rejects (borrow errors, \
 unhandled `Result`s, type mismatches): such mutants are discarded.
 """
-logging_call_pattern = '\b(?:println|eprintln|print|eprint|dbg)!\s*\('
+# Not dbg!: it returns its argument, so what it wraps is program logic.
+logging_call_pattern = '\b(?:println|eprintln|print|eprint)!\s*\('
 fault_examples = """\
 off-by-one, wrong comparison or inverted condition, unchecked or wrapping arithmetic where a \
 checked one is needed, wrong byte order or length prefix, missing bounds or length check, wrong \

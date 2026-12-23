@@ -302,14 +302,42 @@ def _parser(grammar: str):
     return ts.Parser(ts.Language(lang.language()))
 
 
+def _char_offset(src: str, data: bytes) -> Callable[[int], int]:
+    """Map tree-sitter's byte offsets into `data` to character offsets into `src`."""
+    if len(data) == len(src):
+        return lambda b: b
+    return lambda b: len(data[:b].decode("utf-8", errors="replace"))
+
+
+_COMMENTS = {"comment", "line_comment", "block_comment"}
+_LITERALS = {"string_literal", "raw_string_literal", "char_literal",  # Rust
+             "string", "charlist", "sigil", "char", "quoted_atom", "quoted_keyword"}  # Elixir
+
+
+def lex(src: str, grammar: str) -> list[tuple[int, int, bool]]:
+    """Comments and string/char literals, as (start, end, is_comment); see `functions.lex`.
+
+    A literal is one span, whatever is interpolated into it.
+    """
+    data = src.encode("utf-8")
+    char = _char_offset(src, data)
+    out, todo = [], [_parser(grammar).parse(data).root_node]
+    while todo:
+        node = todo.pop()
+        if node.type in _COMMENTS:
+            end = node.end_byte - node.text.endswith(b"\n")  # Rust doc comments include their newline
+            out.append((char(node.start_byte), char(end), True))
+        elif node.type in _LITERALS:
+            out.append((char(node.start_byte), char(node.end_byte), False))
+        else:
+            todo.extend(node.children)
+    return sorted(out)
+
+
 def find_functions(src: str, grammar: str) -> list[SourceFunction]:
     data = src.encode("utf-8")
     tree = _parser(grammar).parse(data)
-    ascii_only = len(data) == len(src)
-
-    def char(b: int) -> int:  # tree-sitter offsets are bytes
-        return b if ascii_only else len(data[:b].decode("utf-8", errors="replace"))
-
+    char = _char_offset(src, data)
     out = []
     for d in SPECS[grammar](tree.root_node):
         s, e = char(d.start_byte), char(d.end_byte)

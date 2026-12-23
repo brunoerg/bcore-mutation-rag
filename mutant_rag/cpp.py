@@ -104,6 +104,18 @@ def strip_comments_and_strings(src: str) -> str:
     return "".join(out)
 
 
+# Literals before comments: `"http://x"` holds no comment, and `'"'` opens no string. A character
+# literal is one character or an escape, so digit separators (1'000'000) are not taken for one.
+_LEX = re.compile(r'''(?P<literal>\bR"(?P<delim>[^()\\\s]{0,16})\(.*?\)(?P=delim)"'''
+                  r'''|"(?:\\.|[^"\\])*"|'(?:\\[^\n][^'\n]*|[^'\\\n])')'''
+                  r'''|//[^\n]*|/\*.*?\*/''', re.S)
+
+
+def lex(src: str) -> list[tuple[int, int, bool]]:
+    """Comments and string/char literals, as (start, end, is_comment); see `functions.lex`."""
+    return [(m.start(), m.end(), m.group("literal") is None) for m in _LEX.finditer(src)]
+
+
 def _match_braces(clean: str) -> dict[int, int]:
     pairs: dict[int, int] = {}
     stack: list[int] = []
