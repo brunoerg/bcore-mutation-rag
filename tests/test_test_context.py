@@ -16,6 +16,7 @@ from mutant_rag.opencode_cli import AGENT, READONLY_AGENT, OpenCodeClient
 from mutant_rag.records import write_jsonl
 from mutant_rag.retrieval import RetrievedBug
 from mutant_rag.synthetic import synthetic_records
+from mutant_rag.profile import load_profile
 from mutant_rag.target import load_target
 from mutant_rag.test_context import (
     TEST_CONTEXT_LLM_SCHEMA,
@@ -206,6 +207,82 @@ def test_gather_static_test_snippets_finds_direct_and_caller_tests(sample_repo):
     assert "src/test/mempool_tests.cpp" in paths
     assert "test/functional/mempool_limit.py" in paths
     assert snippets[0]["path"] == "src/test/mempool_tests.cpp"  # direct hit prioritized first
+
+
+def test_gather_static_test_snippets_for_elixir_uses_unqualified_name(make_repo):
+    repo = make_repo({
+        "lib/exnode/peer.ex": "defmodule Exnode.Peer do\n  def handle(msg, state) do\n    {:ok, state}\n  end\nend\n",
+        "test/exnode/messaging_test.exs": "defmodule Exnode.MessagingTest do\n  use ExUnit.Case\n"
+                                     "  test \"x\" do\n    assert {:ok, 1} = Exnode.Peer.handle(:ping, 1)\n  end\nend\n",
+    })
+    profile = load_profile("exnode")
+    target = load_target(repo / "lib/exnode/peer.ex", function="handle/2", profile=profile)
+    assert target.function_name == "Exnode.Peer.handle/2"
+    snippets = gather_static_test_snippets(target, profile=profile)
+    assert [s["path"] for s in snippets][:1] == ["test/exnode/messaging_test.exs"]
+
+
+RUST_LIB = """\
+pub struct W(u64);
+
+impl W {
+    pub fn to_kwu(self) -> u64 { self.0 / 1000 }
+
+    pub fn outer_fee(self) -> u64 {
+        self.to_kwu() + 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds() { assert_eq!(W(1000).to_kwu(), 1); }
+}
+"""
+
+
+def test_static_discovery_finds_inline_rust_tests_and_method_callers(make_repo):
+    repo = make_repo({
+        "units/src/a.rs": RUST_LIB,
+        "units/src/b.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn b() { assert!(W(1).to_kwu() == 0); }\n}\n",
+        "units/src/c.rs": "pub fn unrelated() { W(1).to_kwu(); }\n",
+        "units/tests/direct.rs": "#[test]\nfn t() { W(5).to_kwu(); }\n",
+        "units/tests/indirect.rs": "#[test]\nfn t() { assert_eq!(W(1).outer_fee(), 1); }\n",
+    })
+    profile = load_profile("rust-bitcoin")
+    target = load_target(repo / "units/src/a.rs", function="to_kwu", profile=profile)
+    got = [(s["path"], s["kind"], s["match_reason"]) for s in gather_static_test_snippets(target, profile=profile)]
+    assert got == [
+        ("units/src/a.rs", "unit", "inline tests: references `to_kwu` directly"),
+        ("units/src/b.rs", "unit", "inline tests: references `to_kwu` directly"),
+        ("units/tests/direct.rs", "unit", "references `to_kwu` directly"),
+        ("units/tests/indirect.rs", "unit", "references caller `outer_fee`"),
+    ]
+
+
+def test_static_discovery_finds_elixir_callers_and_punctuated_names(make_repo):
+    repo = make_repo({
+        "lib/exnode/addr.ex": "defmodule Exnode.Addr do\n  def valid?(a), do: a > 0\n\n"
+                              "  def accept(a) do\n    if valid?(a), do: a\n  end\nend\n",
+        "test/exnode/x_test.exs": "test \"x\" do\n  assert Exnode.Addr.valid?(1)\nend\n",
+        "test/exnode/y_test.exs": "test \"y\" do\n  assert Exnode.Addr.accept(1)\nend\n",
+    })
+    profile = load_profile("exnode")
+    target = load_target(repo / "lib/exnode/addr.ex", function="valid?", profile=profile)
+    got = [(s["path"], s["match_reason"]) for s in gather_static_test_snippets(target, profile=profile)]
+    assert got == [("test/exnode/x_test.exs", "references `valid?` directly"),
+                   ("test/exnode/y_test.exs", "references caller `accept`")]
+
+
+def test_static_discovery_finds_in_class_cpp_callers(make_repo):
+    repo = make_repo({
+        "src/pool.h": "class Pool {\n    int Size() { return 1; }\n\n    int Usage()\n    {\n        return Size();\n    }\n};\n",
+        "src/test/z_tests.cpp": "BOOST_AUTO_TEST_CASE(z)\n{\n    BOOST_CHECK(p.Usage());\n}\n",
+    })
+    target = load_target(repo / "src/pool.h", function="Size")
+    assert [s["match_reason"] for s in gather_static_test_snippets(target)] == ["references caller `Usage`"]
 
 
 # ---- discover_tests & formatting --------------------------------------------

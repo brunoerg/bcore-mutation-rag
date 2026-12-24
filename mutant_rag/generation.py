@@ -14,19 +14,28 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass, field
 
+from .functions import ExtractorConfig, lex
 from .llm import CLIClient
+from .profile import ProfileError, ProjectProfile, default_profile, load_profile
+from .records import resolve_id
 from .retrieval import RetrievedBug
 from .target import Target
 from .test_context import DEFAULT_MAX_PROMPT_CHARS, format_test_context_prompt
 
-PROMPT_VERSION = 5  # 5: optional changed-lines (PR/diff) section
+PROMPT_VERSION = 7  # 5: optional changed-lines (PR/diff) section; 6: project-namespaced bug ids;
+# 7: fixes retrieved from other projects are labeled as such (same-project prompts are unchanged)
 MAX_EXAMPLE_DIFF_CHARS = 3000
 MAX_TEST_CONTEXT_CHARS = DEFAULT_MAX_PROMPT_CHARS
 
-SYSTEM_PROMPT = """\
-You are a mutation-testing assistant for Bitcoin Core (C++). You generate realistic \
+_SYSTEM_PROMPT = """\
+You are a mutation-testing assistant for {project} ({language}). You generate realistic \
 mutants: small, plausible faults of the kind real developers introduced and later fixed. \
 You never have tool access and must answer only with the requested JSON object."""
+
+
+def system_prompt(profile: ProjectProfile | None = None) -> str:
+    profile = profile or default_profile()
+    return _SYSTEM_PROMPT.format(project=profile.display_name, language=profile.language)
 
 MUTANT_SCHEMA = {
     "type": "object",
@@ -45,7 +54,7 @@ MUTANT_SCHEMA = {
                     "mutated_snippet": {"type": "string", "description": "Replacement text for original_snippet."},
                     "explanation": {"type": "string"},
                     "historical_bug_ids": {"type": "array", "items": {"type": "string"},
-                                           "description": "Full IDs (commit:path:function, copied exactly) of the historical bugs that inspired this mutant."},
+                                           "description": "Full IDs (project:commit:path:function, copied exactly) of the historical bugs that inspired this mutant."},
                     "bug_pattern": {"type": "string", "description": "Short name of the fault pattern, e.g. off-by-one, missing lock, wrong comparison."},
                     "expected_behavior_change": {"type": "string", "description": "Concrete observable behavior that differs from the original."},
                 },
@@ -92,9 +101,18 @@ def _changed_lines_section(target: Target, changed_lines: list[int], context_lin
     )
 
 
+def _display_name(project: str) -> str:
+    """A built-in profile's display name, else the project name as recorded."""
+    try:
+        return load_profile(project).display_name
+    except ProfileError:
+        return project
+
+
 def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, max_changed_lines: int,
                  test_context: dict | None = None, changed_lines: list[int] | None = None,
-                 context_lines: int = 0) -> str:
+                 context_lines: int = 0, profile: ProjectProfile | None = None) -> str:
+    profile = profile or default_profile()
     req7 = (
         "7. Test-gap focus: an EXISTING TEST COVERAGE summary is provided below. Prefer "
         "historical-bug-analogous faults targeting untested edge cases, unchecked invariants, "
@@ -114,36 +132,42 @@ def build_prompt(target: Target, examples: list[RetrievedBug], n_mutants: int, m
         "2. Behavior-changing: the mutant must change runtime behavior for some reachable input. "
         "Do NOT produce refactorings, renamings, comment/whitespace-only changes, or edits "
         "you believe are semantically equivalent.\n"
-        "   Do NOT mutate logging or printing: leave LogPrintf/LogPrint/LogInfo/LogDebug/LogTrace/"
-        "LogWarning/LogError/LogPrintLevel/WalletLogPrintf calls, printf/fprintf, and std::cout/std::cerr "
-        "output untouched (their format strings, arguments, and whether they run). Log output is not "
-        "tested, so such mutants are useless. Target the surrounding program logic instead.\n"
-        "3. Must still compile: keep types, names and syntax valid C++.\n"
+        + profile.do_not_mutate
+        + f"3. Must still compile: keep types, names and syntax valid {profile.language}.\n"
         "4. `original_snippet` must be copied VERBATIM from the target function (including indentation) "
         "and must occur exactly once in it. Prefer whole lines.\n"
         "5. Cite the historical bug IDs that inspired each mutant, copying each full ID exactly as written "
-        "after `Historical bug ID:` (commit:path:function, not just the commit hash); explain the analogy in "
+        "after `Historical bug ID:` (project:commit:path:function, not just the commit hash); explain the analogy in "
         "`explanation`.\n"
-        "6. Prefer realistic faults (boundary conditions, missing checks, wrong operator, wrong variable, "
-        "missing lock, incorrect state update, integer overflow) over arbitrary changes. Do not output "
+        f"6. Prefer realistic faults ({profile.fault_examples}) over arbitrary changes. Do not output "
         "duplicate mutants.\n"
         + req7,
         "# Historical bug fixes\n",
     ]
+    foreign = sorted({ex.record.project for ex in examples if ex.record.project != profile.name})
+    if foreign:
+        parts.append(
+            f"Some fixes below come from other codebases ({', '.join(_display_name(p) for p in foreign)}), "
+            f"not from {profile.display_name}. Their names, types, macros and APIs do not exist in the target: "
+            "carry over the fault pattern only, expressed with the target function's own code.\n"
+        )
     for ex in examples:
         r = ex.record
         diff = r.diff if len(r.diff) <= MAX_EXAMPLE_DIFF_CHARS else r.diff[:MAX_EXAMPLE_DIFF_CHARS] + "\n... (truncated)"
+        project = f"- project: {_display_name(r.project)} (another codebase)\n" if r.project != profile.name else ""
         parts.append(
             f"## Historical bug ID: {r.id}\n"
+            f"{project}"
             f"- commit: {r.commit_sha}\n- file: {r.file_path}\n- function: {r.function_name}\n"
             f"- subsystem: {r.subsystem}\n- commit message: {r.subject}\n\n"
             f"```diff\n{diff.rstrip()}\n```\n"
         )
     if test_context is not None:
-        parts.append(format_test_context_prompt(test_context, max_chars=MAX_TEST_CONTEXT_CHARS))
+        parts.append(format_test_context_prompt(test_context, max_chars=MAX_TEST_CONTEXT_CHARS,
+                                                fence=profile.code_fence))
     parts.append(
         f"# Target function\n\nFile: {target.repo_relpath} (subsystem: {target.subsystem})\n\n"
-        f"```cpp\n{target.code}\n```\n"
+        f"```{profile.code_fence}\n{target.code}\n```\n"
     )
     if changed_lines:
         parts.append(_changed_lines_section(target, changed_lines, context_lines))
@@ -228,20 +252,8 @@ def _changed_lines(old: str, new: str) -> int:
 
 
 def resolve_bug_id(cited: str, known: dict[str, str]) -> str:
-    """Map a cited ID to a retrieved record ID.
-
-    Weaker models often shorten `sha:path:function` to the commit prefix (or
-    drop the path). Accept a citation that is a prefix of exactly one known
-    ID, or equals the function suffix of exactly one; otherwise keep it as-is
-    so it is reported in `unknown_bug_ids`.
-    """
-    cited = cited.strip().strip("`")
-    if cited in known:
-        return cited
-    if not cited:
-        return cited
-    hits = [k for k in known if (len(cited) >= 7 and k.startswith(cited)) or k.endswith(":" + cited)]
-    return hits[0] if len(hits) == 1 else cited
+    """Map a cited ID to a retrieved record ID (see `records.resolve_id`)."""
+    return resolve_id(cited, known)
 
 
 def _touches(region_lines: range, allowed: set[int], context_lines: int) -> bool:
@@ -250,12 +262,21 @@ def _touches(region_lines: range, allowed: set[int], context_lines: int) -> bool
 
 def postprocess(raw_mutants: list[dict], target: Target, examples: list[RetrievedBug],
                 max_changed_lines: int, changed_lines: list[int] | None = None,
-                context_lines: int = 0) -> list[Mutant]:
+                context_lines: int = 0, profile: ProjectProfile | None = None) -> list[Mutant]:
     """Turn Claude's snippet pairs into patches; reject invalid ones with a reason.
 
     With `changed_lines` (file line numbers), a mutant whose replaced region is farther than
     `context_lines` from every changed line is rejected as `outside_pr_diff`.
     """
+    profile = profile or default_profile()
+
+    def norm(code: str) -> str:
+        return _normalize_ws(code, profile.extractor)
+
+    def strip(code: str) -> str:
+        return strip_logging(code, profile.logging_call_pattern, extractor=profile.extractor,
+                             terminator=profile.statement_terminator)
+
     allowed = set(changed_lines or ())
     known = {ex.record.id: ex.record.commit_sha for ex in examples}
     seen_patches: set[str] = set()
@@ -286,9 +307,9 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
             m.patch = make_unified_diff(target.file_text, new_file, target.repo_relpath)
             if not m.patch or new_func == func:
                 m.status, m.reject_reason = "rejected", "no_change"
-            elif _normalize_ws(new_func) == _normalize_ws(func):
+            elif norm(new_func) == norm(func):
                 m.status, m.reject_reason = "rejected", "whitespace_only"
-            elif _normalize_ws(strip_logging(new_func)) == _normalize_ws(strip_logging(func)):
+            elif norm(strip(new_func)) == norm(strip(func)):
                 m.status, m.reject_reason = "rejected", "logging_only"
             elif m.changed_lines > max_changed_lines:
                 m.status, m.reject_reason = "rejected", f"not_localized ({m.changed_lines} lines changed)"
@@ -310,63 +331,103 @@ def postprocess(raw_mutants: list[dict], target: Target, examples: list[Retrieve
     return out
 
 
-# Statements whose only effect is log/console output. Bitcoin Core's tests don't assert on
-# these, so mutants confined to them survive without telling us anything about test quality.
-_LOG_CALL_RE = re.compile(
-    r"\b(?:\w+::)*(?:Wallet)?Log(?:Printf|Print|PrintLevel|PrintfCategory|Info|Debug|Trace|Warning|Error)"
-    r"(?:RateLimited)?\s*\("
-    r"|(?<![\w.>:])(?:std::)?(?:printf|fprintf|puts)\s*\("
-)
-_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+# Statements whose only effect is log/console output (the call pattern comes from the project
+# profile). Tests rarely assert on these, so mutants confined to them survive without telling us
+# anything about test quality.
 _STREAM_RE = re.compile(r"\bstd::(?:cout|cerr|clog)\b")
+_MASKED = "\0"
 
 
-def _skip_literal(s: str, i: int) -> int:
-    """i points at a quote; return the index just past the closing quote."""
-    q, i = s[i], i + 1
-    while i < len(s) and s[i] != q:
-        i += 2 if s[i] == "\\" else 1
-    return i + 1
+def _strip_comments(code: str, extractor: ExtractorConfig | None = None) -> tuple[str, str]:
+    """`code` without comments, and a copy of that with every literal masked out (same offsets)."""
+    text, mask, pos = [], [], 0
+    for start, end, is_comment in lex(code, extractor):
+        text.append(code[pos:start])
+        mask.append(code[pos:start])
+        if not is_comment:
+            text.append(code[start:end])
+            mask.append(_MASKED * (end - start))
+        pos = end
+    return "".join(text + [code[pos:]]), "".join(mask + [code[pos:]])
 
 
-def _statement_end(s: str, i: int, paren_depth: int) -> int:
-    """Scan from i to the end of the statement (the ';' after parens close), skipping literals."""
-    depth = paren_depth
-    while i < len(s):
-        c = s[i]
-        if c in "\"'":
-            i = _skip_literal(s, i)
-            continue
-        if c == "(":
+def _close_bracket(mask: str, i: int) -> int | None:
+    """Index of the first unbalanced closing bracket at or after i."""
+    depth = 0
+    for j in range(i, len(mask)):
+        if mask[j] in "([{":
             depth += 1
-        elif c == ")":
+        elif mask[j] in ")]}":
+            if depth == 0:
+                return j
             depth -= 1
-            if depth < 0:  # unbalanced: stop here rather than eat the enclosing code
-                return i
-        elif c == ";" and depth <= 0:
-            return i + 1
-        i += 1
-    return i
+    return None
 
 
-def strip_logging(code: str) -> str:
-    """Remove logging/printing statements so changes confined to them compare equal."""
-    code = _COMMENT_RE.sub("", code)
-    out, i = [], 0
-    while True:
-        m1, m2 = _LOG_CALL_RE.search(code, i), _STREAM_RE.search(code, i)
-        m = min((x for x in (m1, m2) if x), key=lambda x: x.start(), default=None)
-        if m is None:
-            out.append(code[i:])
-            return "".join(out)
-        out.append(code[i:m.start()])
-        i = _statement_end(code, m.end(), 1 if m.re is _LOG_CALL_RE else 0)
+def _statement_end(mask: str, i: int, terminator: str) -> int:
+    """End of the statement that continues at i, for log output that is not a parenthesized call
+    (`std::cout << x;`, Elixir's `Logger.debug "x"`).
+
+    It ends at a `;` (included), at a newline if that is the terminator (not included), or where
+    the enclosing bracket closes; none of them counts inside nested brackets.
+    """
+    depth = 0
+    for j in range(i, len(mask)):
+        c = mask[j]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return j
+            depth -= 1
+        elif depth == 0 and c == ";":
+            return j + 1
+        elif depth == 0 and c == terminator:
+            return j
+    return len(mask)
 
 
-def _normalize_ws(s: str) -> str:
+_CALL_OPEN = re.compile(r"[ \t]*\(")
+_CALL_TERMINATOR = re.compile(r"\s*;")
+
+
+def strip_logging(code: str, log_call_pattern: str | None = None, *,
+                  extractor: ExtractorConfig | None = None, terminator: str = ";") -> str:
+    """Remove logging/printing statements so changes confined to them compare equal.
+
+    Of a call with parentheses only the call itself (and a `;` right after it) is removed: what
+    follows may be real code, such as the next `match` arm or an `else:` on the same line.
+    """
+    if log_call_pattern is None:
+        log_call_pattern = default_profile().logging_call_pattern
+    log_call_re = re.compile(log_call_pattern or r"(?!)")  # an empty pattern: the project logs nothing
+    code, mask = _strip_comments(code, extractor)
+    calls = [(m.start(), m.end(), r is log_call_re) for r in (log_call_re, _STREAM_RE) for m in r.finditer(code)
+             if mask[m.start():m.start() + 1] != _MASKED]
+    out, pos = [], 0
+    for start, end, is_call in sorted(calls):
+        if start < pos:
+            continue  # inside the statement just removed
+        opened = is_call and mask[end - 1] == "("
+        if is_call and not opened and (m := _CALL_OPEN.match(mask, end)):
+            opened, end = True, m.end()
+        if opened:
+            close = _close_bracket(mask, end)
+            if close is None or mask[close] != ")":
+                continue  # unbalanced: keep it rather than eat the code after it
+            m = _CALL_TERMINATOR.match(mask, close + 1)
+            stop = m.end() if m else close + 1
+        else:
+            stop = _statement_end(mask, end, terminator)
+        out.append(code[pos:start])
+        pos = stop
+    out.append(code[pos:])
+    return "".join(out)
+
+
+def _normalize_ws(s: str, extractor: ExtractorConfig | None = None) -> str:
     # Remove comments and collapse whitespace: catches comment/whitespace-only "mutants".
-    s = _COMMENT_RE.sub("", s)
-    return re.sub(r"\s+", "", s)
+    return re.sub(r"\s+", "", _strip_comments(s, extractor)[0])
 
 
 @dataclass
@@ -379,11 +440,12 @@ class GenerationResult:
 def generate(target: Target, examples: list[RetrievedBug], client: CLIClient,
              n_mutants: int = 5, max_changed_lines: int = 3,
              test_context: dict | None = None, changed_lines: list[int] | None = None,
-             context_lines: int = 0) -> GenerationResult:
+             context_lines: int = 0, profile: ProjectProfile | None = None) -> GenerationResult:
+    profile = profile or default_profile()
     prompt = build_prompt(target, examples, n_mutants, max_changed_lines, test_context=test_context,
-                          changed_lines=changed_lines, context_lines=context_lines)
+                          changed_lines=changed_lines, context_lines=context_lines, profile=profile)
     schema = mutant_schema(with_test_context=test_context is not None)
-    resp = client.run_json(prompt, schema, system_prompt=SYSTEM_PROMPT)
+    resp = client.run_json(prompt, schema, system_prompt=system_prompt(profile))
     raw = resp.structured.get("mutants", []) if isinstance(resp.structured, dict) else []
-    mutants = postprocess(raw, target, examples, max_changed_lines, changed_lines, context_lines)
+    mutants = postprocess(raw, target, examples, max_changed_lines, changed_lines, context_lines, profile)
     return GenerationResult(prompt, mutants, resp.to_dict())

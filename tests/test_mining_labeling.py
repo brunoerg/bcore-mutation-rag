@@ -3,51 +3,11 @@ import io
 import pytest
 
 from mutant_rag.labeling import interactive_review, label_stats, set_label
-from mutant_rag.mining import MiningConfig, MiningStats, is_production_cpp, mine, score_message
+from mutant_rag.mining import MiningConfig, MiningStats, is_production_source, mine, score_message
+from mutant_rag.profile import load_profile
 from mutant_rag.records import CONFIRMED, REJECTED, UNREVIEWED, load_records, write_jsonl
 
 from .conftest import git
-
-BUGGY = """#include <cstddef>
-
-// Trim the pool.
-void CTxMemPool::LimitSize(size_t limit)
-{
-    while (!mapTx.empty() && DynamicMemoryUsage() >= limit) {
-        RemoveWorst();
-    }
-}
-
-int CTxMemPool::Size() const
-{
-    return mapTx.size();
-}
-"""
-
-
-def commit(repo, files, msg):
-    for p, c in files.items():
-        (repo / p).parent.mkdir(parents=True, exist_ok=True)
-        (repo / p).write_text(c)
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", msg)
-    return git(repo, "rev-parse", "HEAD").strip()
-
-
-@pytest.fixture
-def history(make_repo):
-    repo = make_repo({"src/txmempool.cpp": BUGGY, "README.md": "x\n"})
-    fixed = BUGGY.replace(">= limit", "> limit")
-    fix_sha = commit(repo, {"src/txmempool.cpp": fixed, "src/test/mempool_tests.cpp": "// test\n"},
-                     "mempool: fix off-by-one in LimitSize\n\nEvicted one tx too many when usage == limit.")
-    commit(repo, {"src/txmempool.cpp": fixed.replace("Trim the pool.", "Trim the mempool.")},
-           "doc: fix typo in comment")
-    commit(repo, {"src/test/mempool_tests.cpp": "// test 2\n"}, "test: fix crash in mempool test")
-    commit(repo, {"src/txmempool.cpp": fixed.replace("mapTx.size()", "mapTx.size() + 0")},
-           "refactor: tidy Size")
-    big = fixed + "".join(f"int F{i}() {{ return {i}; }}\n" for i in range(80))
-    commit(repo, {"src/txmempool.cpp": big}, "mempool: fix many bugs at once")
-    return repo, fix_sha
 
 
 def test_score_message():
@@ -58,12 +18,12 @@ def test_score_message():
     assert s_typo < 2 and s_scripted < 2
 
 
-def test_is_production_cpp():
-    assert is_production_cpp("src/wallet/spend.cpp")
-    assert not is_production_cpp("src/test/util_tests.cpp")
-    assert not is_production_cpp("src/wallet/test/spend_tests.cpp")
-    assert not is_production_cpp("src/leveldb/db/db_impl.cc")
-    assert not is_production_cpp("doc/release-notes.md")
+def test_is_production_source():
+    assert is_production_source("src/wallet/spend.cpp")
+    assert not is_production_source("src/test/util_tests.cpp")
+    assert not is_production_source("src/wallet/test/spend_tests.cpp")
+    assert not is_production_source("src/leveldb/db/db_impl.cc")
+    assert not is_production_source("doc/release-notes.md")
 
 
 def test_mine_extracts_only_real_candidate(history):
@@ -106,3 +66,40 @@ def test_set_label_errors(tmp_path, records):
         set_label(p, "nope", CONFIRMED)
     with pytest.raises(ValueError, match="ambiguous"):
         set_label(p, "5e5e", CONFIRMED)
+
+
+# ---- pairing old and new functions ----
+
+def mined(make_repo, path, old, new, project):
+    repo = make_repo({path: old})
+    (repo / path).write_text(new)
+    git(repo, "commit", "-qam", "Fix crash bug")
+    return [(r.function_name, r.buggy_code, r.fixed_code)
+            for r in mine(repo, MiningConfig(), profile=load_profile(project))]
+
+
+def test_added_trait_method_is_not_paired_with_another_types(make_repo):
+    b = "impl Display for B {\n    fn fmt(&self) -> u8 { 2 }\n}\n"
+    a = "impl Display for A {\n    fn fmt(&self) -> u8 { 9 }\n}\n"
+    assert mined(make_repo, "units/src/a.rs", b, b + "\n" + a, "rust-bitcoin") == []
+
+
+def test_added_elixir_arity_is_not_paired_with_the_other(make_repo):
+    old = "defmodule M do\n  def go(a) do\n    a\n  end\nend\n"
+    new = "defmodule M do\n  def go(a) do\n    a\n  end\n\n  def go(a, b) do\n    a + b\n  end\nend\n"
+    assert mined(make_repo, "lib/m.ex", old, new, "exnode") == []
+
+
+F_INT = "int F(int a)\n{\n    return a;\n}\n"
+F_STR = "int F(std::string s)\n{\n    return s.size();\n}\n"
+
+
+@pytest.mark.parametrize("new", [F_INT + F_STR, F_INT + "\n" + F_STR, F_STR + "\n" + F_INT])
+def test_added_cpp_overload_is_not_paired_with_the_old_one(make_repo, new):
+    assert mined(make_repo, "src/a.cpp", F_INT, new, "bitcoin-core") == []
+
+
+def test_fixed_overload_is_paired_with_its_own_old_version(make_repo):
+    fixed = F_STR.replace("s.size()", "s.size() - 1")
+    assert (mined(make_repo, "src/a.cpp", F_INT + "\n" + F_STR, F_INT + "\n" + fixed, "bitcoin-core")
+            == [("F", F_STR.rstrip(), fixed.rstrip())])

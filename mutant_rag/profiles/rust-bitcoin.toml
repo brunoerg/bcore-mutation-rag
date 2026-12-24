@@ -1,0 +1,78 @@
+# rust-bitcoin (https://github.com/rust-bitcoin/rust-bitcoin): a Cargo workspace of crates.
+#
+# Until 2022 everything lived in one crate under src/; the crates were split out since. Unit tests
+# live inline in `#[cfg(test)] mod tests`: the extractor marks them, so they are never mined and
+# `pr` only mutates them with --include-tests.
+
+name = "rust-bitcoin"
+display_name = "rust-bitcoin"
+language = "Rust"
+code_fence = "rust"
+
+[sources]
+extensions = [".rs"]
+roots = [
+    "src/", "bitcoin/src/", "primitives/src/", "units/src/", "hashes/src/", "internals/src/",
+    "io/src/", "p2p/src/", "network/src/", "consensus_encoding/src/", "base58/src/",
+    "chacha20_poly1305/src/", "crypto/src/", "addresses/src/", "bip158/src/",
+]
+non_production_patterns = [
+    '(^|/)(tests?|benches|bench)\.rs$',       # src/foo/tests.rs, src/bench.rs
+    '(^|/)(tests|benches|examples)/',
+]
+
+[subsystems]
+default = "bitcoin"
+rules = [
+    ["primitives/", "primitives"], ["units/", "units"], ["hashes/", "hashes"], ["internals/", "internals"],
+    ["io/", "io"], ["p2p/", "p2p"], ["network/", "p2p"], ["consensus_encoding/", "consensus_encoding"],
+    ["base58/", "base58"], ["chacha20_poly1305/", "chacha20_poly1305"], ["crypto/", "crypto"],
+    ["addresses/", "address"], ["bip158/", "bip158"],
+]
+# Modules of the bitcoin crate, before and after the split: bitcoin/src/blockdata/script/x.rs -> blockdata.
+dir_roots = ["bitcoin/src/", "src/"]
+aliases = { util = "util", network = "p2p" }
+
+[extractor]
+backend = "tree-sitter"
+grammar = "rust"
+
+[mining]
+extra_rules = [
+    { pattern = '\b(clippy|rustfmt|fmt|lint|msrv|nightly|docs?|rustdoc|ci|cargo\.lock|lock ?files?|semver|api files?)\b', weight = -1.5, reason = "tooling" },
+    { pattern = '\bfix(es|ed)? (the )?(typo|comment|docs?|links?|build|ci|lint|clippy|warnings?|imports?|feature gate|no.?std)\b', weight = -3.0, reason = "non-behavioral fix" },
+    { pattern = '\b(panic|overflow|underflow|out[- ]of[- ]bounds|unwrap|off[- ]by[- ]one|consensus)\b', weight = 0.5, reason = "runtime fault" },
+]
+max_files = 3
+max_changed_lines = 60
+max_functions_per_commit = 3
+
+[generation]
+do_not_mutate = """
+   Do NOT mutate `debug_assert!`-family macros, `#[cfg(...)]`/`#[derive(...)]` attributes, doc \
+comments, or `unreachable!()` arms. Do not make changes the compiler rejects (borrow errors, \
+unhandled `Result`s, type mismatches): such mutants are discarded.
+"""
+# Not dbg!: it returns its argument, so what it wraps is program logic.
+logging_call_pattern = '\b(?:println|eprintln|print|eprint)!\s*\('
+fault_examples = """\
+off-by-one, wrong comparison or inverted condition, unchecked or wrapping arithmetic where a \
+checked one is needed, wrong byte order or length prefix, missing bounds or length check, wrong \
+variant in a match, swapped arguments, ignored `Err`, wrong constant"""
+
+[tests]
+path_pattern = '(^|/)(tests|benches|fuzz)/|(^|/)tests?\.rs$'
+extensions = [".rs"]
+kinds = [["fuzz", '^fuzz/'], ["unit", 'tests|benches']]
+locations = [
+    "Inline `#[cfg(test)] mod tests` at the bottom of the same file as the target (the most common place)",
+    "Integration tests in `<crate>/tests/`, e.g. `bitcoin/tests/serde.rs`, `units/tests/`",
+    "Fuzz targets in `fuzz/fuzz_targets/`",
+]
+assertion_examples = "`assert!`, `assert_eq!`, `assert_ne!`, `#[should_panic]`, `.unwrap_err()` checks, test vectors, etc."
+cmd_examples = "cargo test -p bitcoin <test name filter>, cargo test -p bitcoin-units"
+
+[validation]
+# The lock file in the repository is Cargo-recent.lock (or Cargo-minimal.lock).
+build_cmd = "cp -n Cargo-recent.lock Cargo.lock; cargo test --workspace --all-features --no-run"
+test_cmds = ["cargo test --workspace --all-features"]

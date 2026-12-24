@@ -1,0 +1,78 @@
+# exnode (https://github.com/brunoerg/exnode): a Bitcoin full node in Elixir.
+#
+# Only the Elixir code is covered. The C NIFs in native/ need a profile of their own (a profile
+# has one extractor): copy secp256k1.toml's layout with roots = ["native/"].
+
+name = "exnode"
+display_name = "exnode"
+language = "Elixir"
+code_fence = "elixir"
+
+[sources]
+extensions = [".ex"]
+roots = ["lib/"]
+
+[subsystems]
+default = "core"
+# lib/exnode/p2p/peer/conn.ex -> p2p; lib/exnode/mempool.ex -> core; lib/mix/tasks/x.ex -> tasks
+dir_roots = ["lib/exnode/", "lib/mix/"]
+
+[extractor]
+backend = "tree-sitter"
+grammar = "elixir"
+
+[mining]
+# Conventional Commits subjects. Built-in rules score a bare "fix(scope):" low, since "fix" alone
+# says little; here the type is the author's own classification.
+extra_rules = [
+    { pattern = '^fix(\([^)]*\))?!?:', weight = 1.5, reason = "conventional fix" },
+    { pattern = '^fix\((makefile|ci|build|deps|test|tests|docs)\)', weight = -3.0, reason = "non-code fix scope" },
+    { pattern = '^(ci|chore|docs|test|style|refactor|build)(\([^)]*\))?!?:', weight = -2.0, reason = "non-fix type" },
+    { pattern = '\b(type )?warnings?\b|\bdialyzer\b|\bcredo\b', weight = -1.5, reason = "warnings/lint" },
+]
+max_files = 4
+max_changed_lines = 80
+max_functions_per_commit = 4
+
+[generation]
+do_not_mutate = """
+   Do NOT mutate Logger calls, `@doc`/`@moduledoc`/`@spec` attributes, or `:telemetry` events: \
+they do not change what the node computes.
+"""
+# Elixir statements end at the newline.
+statement_terminator = "\n"
+# Not IO.inspect: it returns its argument, so what it wraps is program logic.
+logging_call_pattern = '\bLogger\.(?:debug|info|notice|warning|warn|error|critical)\b|\bIO\.puts\('
+fault_examples = """\
+wrong pattern or guard, missing or reordered function clause, inverted condition, off-by-one in \
+binary sizes or ranges, wrong default, wrong tuple tag or atom, swallowed {:error, _}, wrong \
+GenServer state update, missing timeout or monitor"""
+
+[tests]
+path_pattern = '^test/'
+extensions = [".exs", ".ex"]
+kinds = [["unit", '^test/']]
+locations = [
+    "ExUnit tests in `test/exnode/`, which mirrors `lib/exnode/` (e.g. `test/exnode/p2p/` for `lib/exnode/p2p/`)",
+    "Property tests in `test/exnode/properties/` and interop tests against Bitcoin Core in `test/exnode/interop/`",
+    "Shared helpers and fixtures in `test/support/` and `test/fixtures/`",
+]
+assertion_examples = "`assert`, `refute`, `assert_raise`, `assert_receive`, pattern-matching `assert {:ok, _} = ...`, etc."
+cmd_examples = "mix test test/exnode/p2p/peer_test.exs, mix test --only <tag>"
+
+[validation]
+# A fresh worktree has none of the ignored directories the build needs, so they come from the main
+# checkout ({repo}): deps/ and the compiled dependencies are copied (building RocksDB takes long;
+# some tests also compile the dev environment), without exnode's own modules; vendor/bitcoin, which
+# the NIFs link against and some tests read, is only read and so linked. Compiling for the test environment is what `mix test` reuses.
+build_cmd = """
+if [ ! -e deps ] && [ -d "{repo}/deps" ]; then cp -Rp "{repo}/deps" deps || exit 1; fi
+if [ ! -e _build ] && [ -d "{repo}/_build" ]; then cp -Rp "{repo}/_build" _build && rm -rf _build/*/lib/exnode || exit 1; fi
+if [ ! -e vendor/bitcoin ]; then mkdir -p vendor && ln -s "{repo}/vendor/bitcoin" vendor/bitcoin || exit 1; fi
+MIX_ENV=test mix do deps.get + compile
+"""
+# The CLI tests expect `--max-connections 999999` to exceed the file descriptor limit; where that is
+# higher (some shells and agents raise it) the node starts instead and the tests time out.
+# Disk-heavy tests can exceed ExUnit's 60 s limit, and limits of their own, when many run at once.
+# The whole suite takes about 20 minutes; pass --test-cmd to run only the tests that matter.
+test_cmds = ["ulimit -n 10240; mix test --timeout 300000 --max-cases 4"]

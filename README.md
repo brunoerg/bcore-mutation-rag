@@ -1,6 +1,7 @@
 # mutant_rag — historical-bug-based mutation testing for Bitcoin Core
 
-Given a C++ function from Bitcoin Core, `mutant_rag` retrieves similar
+Given a C++ function from Bitcoin Core (or a function from another project in C, C++, Rust or
+Elixir, see [Project profiles](#project-profiles)), `mutant_rag` retrieves similar
 **historical bug fixes** from the project's git history. It then asks an LLM (through the
 Claude Code, Codex or opencode CLI) to generate **realistic mutants** that re-introduce analogous faults. Each mutant
 is a unified diff with an explanation and the historical commits that inspired it.
@@ -20,8 +21,11 @@ target.cpp ───────────────────────
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e '.[test]'      # sentence-transformers, faiss-cpu, numpy, pytest
+.venv/bin/pip install -e '.[test]'      # sentence-transformers, faiss-cpu, numpy, pytest, tree-sitter grammars
 ```
+
+Projects in Rust or Elixir need their tree-sitter grammar: `pip install -e '.[rust]'` or
+`'.[elixir]'` (the `test` extra includes both).
 
 You also need one agent CLI installed and logged in. Pick it with `--backend` on `triage` and
 `generate`:
@@ -133,7 +137,8 @@ A commit becomes a candidate only if **all** of these hold:
   scripted-diff, move-only, …). A bare "fix" is worth only +1.
 * It is not a merge commit, and it touches ≤ 3 production C++ files with ≤ 60 changed lines.
   Vendored subtrees (leveldb, secp256k1, …), tests and benches don't count as bug locations.
-* The change maps to ≤ 3 functions that exist both before and after the commit.
+* The change maps to ≤ 3 functions that exist both before and after the commit, matched by full
+  name. An overload the commit adds is not paired with one it left unchanged.
 
 The score and the matched reasons are stored per record (`candidate_score`,
 `candidate_reasons`), so the heuristic itself can be audited. Mined records are stored as
@@ -175,13 +180,144 @@ A suggested protocol for research use: triage everything, hand-label the `uncert
 audit a random sample of ~30–50 confident verdicts, and report that agreement alongside results.
 Optionally, run experiments on both the human-only and human+triage datasets.
 
-## Record format (`data/bugs.jsonl`)
+## Project profiles
+
+Everything specific to one codebase lives in a **project profile**, a TOML file read by
+`mutant_rag/profile.py`:
+
+* source layout: file extensions, source roots, vendored subtrees, and test/bench paths
+* the path → subsystem map
+* how to find functions: the built-in C/C++ extractor and the macros it has to know
+  (thread-safety annotations, `MAIN_FUNCTION`), or a tree-sitter grammar for other languages
+* extra commit-message scoring rules for mining
+* prompt wording (project name, language, code fence) and code that must not be mutated
+  (logging)
+* test layout for `discover-tests`
+* default `validate` build and test commands
+
+Built-in profiles:
+
+| `--project` | repository | notes |
+|---|---|---|
+| [`bitcoin-core`](mutant_rag/profiles/bitcoin-core.toml) (default) | bitcoin/bitcoin | reproduces the tool's earlier hardcoded behavior exactly (`tests/test_profile.py` checks this against a snapshot) |
+| [`secp256k1`](mutant_rag/profiles/secp256k1.toml) | bitcoin-core/secp256k1 | C; production code is mostly `*_impl.h` headers; `VERIFY_CHECK` and timing-only changes are not mutated; validation enables the recovery module, which is off by default |
+| [`rust-bitcoin`](mutant_rag/profiles/rust-bitcoin.toml) | rust-bitcoin/rust-bitcoin | Rust (tree-sitter); a Cargo workspace whose crates were split out of one `src/` over the history; inline `#[cfg(test)]` modules and Kani proofs are test code; validation runs `cargo test --workspace` |
+| [`exnode`](mutant_rag/profiles/exnode.toml) | brunoerg/exnode | Elixir (tree-sitter); the clauses of a function (`name/arity`) are one definition; Conventional Commits `fix(scope):` subjects count as fixes; ExUnit `test`/`property` blocks count as test code; the C NIFs in `native/` are not covered; `validate` copies `deps/` and the compiled dependencies from the main checkout and links its `vendor/bitcoin` |
+| [`libbitcoin-system`](mutant_rag/profiles/libbitcoin-system.toml) | libbitcoin/libbitcoin-system | C++20; templates live in `include/bitcoin/system/impl/**/*.ipp` (`TEMPLATE`/`CLASS` macros); subsystems come from the directory, merging names the layout used over the years; `BC_ASSERT` is not mutated; vendored libqrencode is excluded |
+
+Select a profile with `--project NAME|path.toml` on any command that takes `--runs-dir`, plus
+`label`:
+
+```bash
+python -m mutant_rag mine  --project secp256k1 --repo ~/src/secp256k1   # -> data/secp256k1/bugs.jsonl
+python -m mutant_rag index --project secp256k1                          # -> data/secp256k1/index
+```
+
+Each project keeps its data under `data/<project>/`: `bugs.jsonl` is the default for `mine --out`
+and for `--dataset`, and `index/` is the default for `--index-dir`. Explicit paths always win.
+With an explicit `--dataset`, `index` and `triage` take the project from its records when
+`--project` is not given. `index` refuses to pick a default index if the records are from several
+projects or don't match `--project`; pass `--index-dir` for those. `triage` judges one project at a
+time: on a mixed dataset, `--project` selects whose records to triage.
+For `bitcoin-core`, the pre-profile layout (`data/bugs.jsonl`, `data/index`) is still used when
+only it exists, with a note asking you to move it.
+
+All fields except `name` are optional; unknown keys and values of the wrong type are rejected. Runs record the profile's
+name, path and SHA-256 in `run.json`, and generation runs also record them in the mutants file.
+`validate` reuses the profile the mutants were generated with, so its `[validation]` defaults
+apply without repeating `--build-cmd`/`--test-cmd`. If that profile can no longer be loaded, pass
+`--project`, or both commands.
+
+### Languages other than C/C++
+
+The function extractor has two backends. C and C++ use the built-in heuristic (`cpp.py`). It
+needs no build, so it also works on old file snapshots. Other languages use a
+[tree-sitter](https://tree-sitter.github.io/) grammar, chosen in the profile:
+
+```toml
+language = "Rust"        # as written in prompts
+code_fence = "rust"
+
+[extractor]
+backend = "tree-sitter"
+grammar = "rust"         # the Python package tree_sitter_rust (pip install tree-sitter-rust)
+
+[generation]
+fault_examples = "off-by-one, unchecked arithmetic, wrong byte order, ..."   # prompt requirement 6
+```
+
+Each grammar also needs a spec in `mutant_rag/treesitter.py` saying which syntax nodes are function
+definitions and how to name them. Rust and Elixir have one:
+
+* **Rust:** methods are named after their `impl` type (`Weight::to_kwu_ceil`), and methods of
+  trait impls use Rust's path syntax (`<Bar as fmt::Display>::fmt`), so `impl From<u8>` and
+  `impl From<u16>` don't collide. Functions inside brace-bodied macro calls (rust-bitcoin's
+  `define_extension_trait! { ... }`) are found by parsing the macro body as Rust.
+  `macro_rules!` templates are not definitions. Functions under `#[test]`, `#[cfg(test)]` or
+  Kani proofs are marked as test code: they are never mined, and `pr` mutates them only with
+  `--include-tests`.
+* **Elixir:** `def`/`defp`/`defmacro` clauses of one name and arity form a single function,
+  `Module.name/arity`, including clauses generated by a module-level `for`. `--function` accepts
+  `Exnode.P2P.Peer.init/1`, `init/1` or `init`. ExUnit `test` and `property` blocks are marked as
+  test code and named `Module.test "describe name"`.
+
+`scripts/check_treesitter_extractor.py` checks an extractor on a checkout. It reports files the
+grammar can't parse, and definition lines (`fn`, `def`, ...) that no extracted function covers:
+
+```bash
+python scripts/check_treesitter_extractor.py --repo ~/src/rust-bitcoin --project rust-bitcoin
+```
+
+On rust-bitcoin (Feb 2026 master) all 4,488 definitions with a body are covered. 124 more have no
+body and 212 are in `macro_rules!` templates. One file needs tree-sitter's error recovery: the
+grammar doesn't accept `where (): Trait` bounds. On exnode (Dec 2026 master) all 3,829 are covered,
+with no parse errors.
+
+Validation runs the profile's build and test commands unchanged. Mutants that don't compile come
+back as `compile_failed`, as for C++.
+
+### Retrieving fixes from other projects
+
+`search`, `generate` and `pr` retrieve only from the target's own project by default. With
+`--from-project NAME` (repeatable), they retrieve from the named projects' indexes
+(`data/<project>/index`) instead. Include the target's own project to keep it. `--from-project all`
+uses every project with an index under `data/`:
+
+```bash
+# A secp256k1 function, inspired by its own fixes and by libbitcoin-system's
+python -m mutant_rag generate --project secp256k1 --file ~/src/secp256k1/src/ecdsa_impl.h \
+    --function secp256k1_ecdsa_sig_parse --from-project secp256k1 --from-project libbitcoin-system --top-k 6
+```
+
+The indexes must be built with the same embedder. `--index-dir` (repeatable) replaces the
+default indexes, for example with a single index built from several datasets. Results are always
+restricted to the selected projects, so a mixed index can be shared.
+
+Similarity favors a project's own fixes, whatever the fault, because they share its naming and
+idioms. Merged purely by score (`--mix score`), secp256k1's 17 accepted fixes took 79 of the 85
+top-5 slots for their own functions, even with libbitcoin-system's 114 fixes and Bitcoin Core's
+254 in the pool. With more than one project selected, the default `--mix balanced` ranks each
+project separately and alternates between them, starting with the target's project. A top-k of
+`k` then keeps only about `k / projects` of the target's own fixes, so raise `--top-k` with it.
+
+Fixes from another project are marked in the prompt ("project: libsecp256k1 (another codebase)").
+The prompt also notes that their names and APIs do not exist in the target, so only the fault
+pattern carries over. `retrieval.json` lists each index and the `balance` order.
+
+Cross-project retrieval helps most when the target's own history is small. In leave-one-out
+retrieval for secp256k1, some foreign fixes are close analogues: libbitcoin's `encode_signature`
+(uninitialized variable) for `secp256k1_ecdsa_sign`, Bitcoin Core's `base_uint::bits` (signed
+shift) for `secp256k1_wnaf_fixed`, and base58/hex decoders for DER parsing. Others come back
+for almost every query, such as libbitcoin's long `ec_sum` and `double_sha256_x1_portable`.
+
+## Record format (`data/<project>/bugs.jsonl`)
 
 One JSON object per line, one per (commit, file, function):
 
 | field | meaning |
 |---|---|
-| `id` | `<sha[:12]>:<file>:<function>` |
+| `id` | `<project>:<sha[:12]>:<file>:<function>` |
+| `project` | name of the project profile the record was mined with |
 | `commit_sha`, `parent_sha`, `author_date` | provenance |
 | `file_path`, `function_name`, `subsystem` | location (subsystem derived from path) |
 | `commit_message` | full message |
@@ -195,9 +331,15 @@ One JSON object per line, one per (commit, file, function):
 You can also curate records by hand. Any JSONL file with these fields can be passed via
 `index --dataset` (repeatable).
 
+The project namespace keeps ids unique across repositories (a fork shares commits and paths with
+its upstream). Records written before profiles existed have no `project` field and ids without
+the namespace. They are read as `bitcoin-core` and get the `bitcoin-core:` prefix, and they're
+saved in the new format the next time the file is written. Everywhere a record id is accepted
+(`label --id`, the bug ids an LLM cites), the project prefix may be left out.
+
 ## Design notes
 
-**Index** (`data/index/`): `index.faiss` is an `IndexIDMap2(IndexFlatIP)` over L2-normalized
+**Index** (`data/<project>/index/`): `index.faiss` is an `IndexIDMap2(IndexFlatIP)` over L2-normalized
 vectors, so scores are cosine similarities. `metadata.jsonl` (records and content hashes) and
 `manifest.json` (embedder, dim, text-format version) are stored separately. Reloading never
 re-embeds. Incremental indexing re-embeds only records whose embedded content changed;
@@ -270,12 +412,14 @@ under a temp directory, runs `git apply --check` and then `git apply`, and runs 
 test commands (with `{worktree}`, `{file}` and `{repo}` placeholders and `MUTANT_*` env vars). It
 then removes the worktrees and prunes. `--worktree-mode shared` (the default) reuses one worktree,
 reset between mutants, so incremental/ccache builds stay fast. `per-mutant` gives full
-isolation. A **baseline** (unmutated) build and test run is recorded first, so you can confirm
-the selected tests pass without mutations. A fingerprint of the main checkout (HEAD and
+isolation. A **baseline** (unmutated) build and test run is recorded first. If it does not build
+or its tests fail, no mutant is run: each one is marked `skipped` and `validate` exits with status 1,
+because a mutant "killed" by tests that already fail means nothing. Choose tests that pass
+without mutations, or pass `--no-baseline` to skip the check. A fingerprint of the main checkout (HEAD and
 `git status`) is compared before and after.
 
 Outcomes are `not_applicable`, `applied`, `compile_failed`, `build_timeout`, `compiled`,
-`killed`, `test_timeout`, `survived` and `error`. **`survived` is not a verdict.** A survivor
+`killed`, `test_timeout`, `survived`, `skipped` (the baseline failed) and `error`. **`survived` is not a verdict.** A survivor
 may be equivalent or simply uncovered by the selected tests, and the tool deliberately does
 not classify it as useful or non-equivalent.
 
@@ -328,7 +472,16 @@ compiles and runs a test in temporary worktrees and expects one `killed` and one
   pip install clang   # Python bindings; also needs a libclang library, e.g. `brew install llvm`
   python scripts/check_cpp_extractor.py --repo ~/src/bitcoin --build-dir build --fail-under 99.5
   python scripts/check_cpp_extractor.py --repo ~/src/bitcoin --files 'src/txmempool*'   # quick
+  python scripts/check_cpp_extractor.py --repo ~/src/secp256k1 --project secp256k1  # another profile
   ```
+
+  On libsecp256k1 (Dec 2026 master, default CMake build), all 930 function definitions match
+  exactly (524 in production code, 406 in tests), with none spurious.
+  On libbitcoin-system (May 2026 master), 3,371 of 3,373 production definitions (99.9%) match, and
+  all 4,465 test definitions do. That count includes 96 member templates of class templates where
+  the heuristic also keeps the class template's header line (`TEMPLATE` or `template <...>`), which
+  clang leaves out but the definition needs (`exact_template_header`). The 2 that differ are
+  constructors whose header is split across `#ifdef` branches. None are missed or spurious.
 
   The build dir needs a `compile_commands.json` (`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`). A full run
   takes a few minutes. Add each new failure the script finds to `tests/test_cpp.py` as a regression
@@ -348,7 +501,10 @@ compiles and runs a test in temporary worktrees and expects one `killed` and one
 ```
 mutant_rag/
   records.py     BugRecord schema, JSONL I/O, label constants
-  cpp.py         C++ function extraction, subsystem mapping
+  profile.py     project profiles (profiles/*.toml): everything specific to one codebase
+  functions.py   function extraction entry point: picks the profile's extractor backend
+  cpp.py         C/C++ function extraction heuristic (project macros come from the profile)
+  treesitter.py  tree-sitter extraction for other languages (Rust, Elixir specs)
   mining.py      git mining + candidate heuristics
   triage.py      LLM-assisted pre-classification of candidates
   labeling.py    interactive / scripted manual validation, review queues, agreement stats
@@ -369,7 +525,8 @@ mutant_rag/
   synthetic.py   synthetic dataset (tests/demos)
   cli.py         argparse CLI
 tests/           unit + end-to-end tests
-scripts/         dev tools (check_cpp_extractor.py: compare cpp.py against libclang)
+scripts/         dev tools (check_cpp_extractor.py: compare cpp.py against libclang;
+                 check_treesitter_extractor.py: coverage of a tree-sitter extractor)
 examples/        synthetic dataset and demo target
 ```
 

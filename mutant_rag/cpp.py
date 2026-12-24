@@ -1,20 +1,24 @@
-"""Lightweight, dependency-free C++ helpers.
+"""Lightweight, dependency-free C/C++ helpers.
 
 Function extraction here is a heuristic brace matcher, not a parser. It handles
-the common Bitcoin Core shapes (free functions, qualified member functions,
+the common shapes (free functions, qualified member functions,
 in-class member definitions, constructor initializer lists, trailing
 annotations such as EXCLUSIVE_LOCKS_REQUIRED), which is enough to slice
 historical fixes down to function level. It needs no build flags, so it also works
-on historical file snapshots from `git show`.
+on historical file snapshots from `git show`. Project-specific macros (thread-safety
+annotations, `MAIN_FUNCTION`-style body macros) come from the project profile through
+`ExtractorConfig`.
 
-`scripts/check_cpp_extractor.py` measures it against libclang on a configured
+This is the `heuristic` backend of `functions.find_functions`; other languages use
+`treesitter.py`. `scripts/check_cpp_extractor.py` measures it against libclang on a configured
 Bitcoin Core build. Run it after changing this module.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+
+from .functions import ExtractorConfig, SourceFunction, _default_config
 
 _NON_FUNCTION_KEYWORDS = {
     "if", "for", "while", "switch", "catch", "do", "else", "try", "return",
@@ -27,30 +31,14 @@ _SKIP_PAREN_GROUPS = {"decltype", "requires", "explicit", "alignas", "__attribut
 # `enum Network ParseNetwork(...)`, `struct timeval f(...)`: elaborated return types.
 _ELABORATED_RETURN = re.compile(
     r"\s*(?:enum|struct|class|union)\s+(?:class\s+|struct\s+)?[A-Za-z_][\w:]*(?:<[^<>()]*>)?[\s*&]+[A-Za-z_~][\w:]*\s*\(")
-# Brace-bodied macros with no parameter list, mapped to the function they define.
-_BODY_MACROS = {"MAIN_FUNCTION": "main"}
 # A statement-like macro invocation on its own line(s), e.g. `BOOST_AUTO_TEST_SUITE(x)`.
 _STATEMENT_MACRO = re.compile(r"\s*[A-Z][A-Z0-9_]+\s*\(")
 _ACCESS_SPECIFIER = re.compile(r"(public|private|protected)\s*:")
-# Clang thread-safety / attribute macros that precede brace-initialized members.
-_ANNOTATION_MACROS = {
-    "GUARDED_BY", "PT_GUARDED_BY", "EXCLUSIVE_LOCKS_REQUIRED", "SHARED_LOCKS_REQUIRED",
-    "LOCKS_EXCLUDED", "ACQUIRED_AFTER", "ACQUIRED_BEFORE", "LOCK_RETURNED",
-    "EXCLUSIVE_LOCK_FUNCTION", "UNLOCK_FUNCTION", "LIFETIMEBOUND", "ALIGNAS",
-}
 _IDENT = re.compile(r"[A-Za-z_~][A-Za-z0-9_]*$")
 
 
-@dataclass(frozen=True)
-class CppFunction:
-    name: str  # possibly qualified, e.g. "CTxMemPool::check"
-    start: int  # char offset of the header start (inclusive)
-    end: int  # char offset just past the closing brace
-    start_line: int  # 1-based
-    end_line: int  # 1-based, inclusive
-
-    def text(self, source: str) -> str:
-        return source[self.start:self.end]
+# Kept here for callers that predate the language-neutral `functions` module.
+CppFunction = SourceFunction
 
 
 def strip_comments_and_strings(src: str) -> str:
@@ -114,6 +102,18 @@ def strip_comments_and_strings(src: str) -> str:
         else:
             i += 1
     return "".join(out)
+
+
+# Literals before comments: `"http://x"` holds no comment, and `'"'` opens no string. A character
+# literal is one character or an escape, so digit separators (1'000'000) are not taken for one.
+_LEX = re.compile(r'''(?P<literal>\bR"(?P<delim>[^()\\\s]{0,16})\(.*?\)(?P=delim)"'''
+                  r'''|"(?:\\.|[^"\\])*"|'(?:\\[^\n][^'\n]*|[^'\\\n])')'''
+                  r'''|//[^\n]*|/\*.*?\*/''', re.S)
+
+
+def lex(src: str) -> list[tuple[int, int, bool]]:
+    """Comments and string/char literals, as (start, end, is_comment); see `functions.lex`."""
+    return [(m.start(), m.end(), m.group("literal") is None) for m in _LEX.finditer(src)]
 
 
 def _match_braces(clean: str) -> dict[int, int]:
@@ -181,11 +181,12 @@ def _is_requires_body(clean: str, open_idx: int) -> bool:
     return re.search(r"\brequires\s*$", clean[max(0, j - 40):j + 1]) is not None
 
 
-def _function_name(header: str) -> str | None:
+def _function_name(header: str, cfg: ExtractorConfig) -> str | None:
     """Return the function name for a header that looks like a function definition."""
     h = header.strip()
-    if h in _BODY_MACROS:
-        return _BODY_MACROS[h]
+    body_macros = dict(cfg.body_macros)
+    if h in body_macros:
+        return body_macros[h]
     if not h or "(" not in h:
         return None
     # Drop template<...> prefixes and access specifiers.
@@ -201,8 +202,8 @@ def _function_name(header: str) -> str | None:
     pre_paren = h.split("(", 1)[0]
     if re.search(r"\]\s*$", pre_paren) and not re.search(r"\boperator\s*\[\s*\]\s*$", pre_paren):
         return None  # lambda: `[captures](...)`
-    if h.endswith("="):
-        return None  # aggregate initializer
+    if h.endswith(("=", ",")):
+        return None  # aggregate initializer, or a nested brace inside one: `{1, F(x), {2, 3}}`
     # Find the first top-level '(' whose preceding token is an identifier (or operator).
     # Mask operator symbols (operator<, operator->, ...) so they don't count as angle brackets.
     masked = re.sub(
@@ -235,7 +236,8 @@ def _function_name(header: str) -> str | None:
                 name = re.sub(r"\s+", " ", (prefix.group(1) if prefix else "") + op.group(1)).strip()
                 # User-defined literal: `operator""_MiB` (the "" was blanked with the strings).
                 return re.sub(r"\boperator (_\w+)$", r'operator""\1', name)
-            ident = re.search(r"((?:[A-Za-z_]\w*(?:<[^<>()]*>)?::)*~?[A-Za-z_]\w*)$", before)
+            # Explicit specializations carry template arguments on the name: `size_of<int>()`.
+            ident = re.search(r"((?:[A-Za-z_]\w*(?:<[^<>()]*>)?::)*~?[A-Za-z_]\w*)(?:<[^<>()]*>)?$", before)
             if not ident:
                 return None
             name = ident.group(1)
@@ -245,7 +247,7 @@ def _function_name(header: str) -> str | None:
             if re.match(r"\(\s*[*&]", h[m.start():]):
                 return None  # function-pointer member: `void (*m_fn)(int){nullptr};`
             last = name.split("::")[-1]
-            if last in _NON_FUNCTION_KEYWORDS or last in _ANNOTATION_MACROS:
+            if last in _NON_FUNCTION_KEYWORDS or last in cfg.annotation_macros:
                 return None
             # Test macros (BOOST_AUTO_TEST_CASE(x), FUZZ_TARGET(x)): keep the first
             # argument so that each test case gets a distinct name.
@@ -284,11 +286,12 @@ def _trim_header_start(clean: str, hs: int, open_idx: int) -> int:
         hs = m.end()
 
 
-def find_functions(src: str) -> list[CppFunction]:
+def find_functions(src: str, cfg: ExtractorConfig | None = None) -> list[SourceFunction]:
     """Return function definitions (outermost function-like blocks) in source order."""
+    cfg = cfg if cfg is not None else _default_config()
     clean = strip_comments_and_strings(src)
     close_of = _match_braces(clean)
-    funcs: list[CppFunction] = []
+    funcs: list[SourceFunction] = []
     covered_until = -1
     for o in sorted(close_of):
         if o < covered_until:
@@ -299,92 +302,32 @@ def find_functions(src: str) -> list[CppFunction]:
         if hs > 0 and clean[hs - 1] == "(":
             continue  # inside an argument list, e.g. a lambda passed in a constructor init list
         hs = _skip_statement_macros(clean, hs, o)
-        name = _function_name(clean[hs:o])
+        name = _function_name(clean[hs:o], cfg)
         if not name:
             continue
         c = close_of[o]
         hs = _trim_header_start(clean, hs, o)
         start_line = src.count("\n", 0, hs) + 1
         end_line = src.count("\n", 0, c) + 1
-        funcs.append(CppFunction(name, hs, c + 1, start_line, end_line))
+        funcs.append(SourceFunction(name, hs, c + 1, start_line, end_line))
         covered_until = c
     return funcs
 
 
-def function_at_line(src: str, line: int) -> CppFunction | None:
-    for f in find_functions(src):
+def function_at_line(src: str, line: int, cfg: ExtractorConfig | None = None) -> SourceFunction | None:
+    for f in find_functions(src, cfg):
         if f.start_line <= line <= f.end_line:
             return f
     return None
 
 
-def function_by_name(src: str, name: str) -> CppFunction | None:
+def function_by_name(src: str, name: str, cfg: ExtractorConfig | None = None) -> SourceFunction | None:
     """Match a full or unqualified name; the first definition wins."""
-    funcs = find_functions(src)
+    funcs = find_functions(src, cfg)
     for f in funcs:
         if f.name == name:
             return f
     for f in funcs:
-        if f.name.split("::")[-1] == name.split("::")[-1]:
+        if f.name.split("::")[-1] == name:
             return f
     return None
-
-
-# Ordered: first matching prefix wins.
-_SUBSYSTEM_RULES: list[tuple[str, str]] = [
-    ("src/wallet/", "wallet"),
-    ("src/qt/", "gui"),
-    ("src/rpc/", "rpc"),
-    ("src/script/", "script"),
-    ("src/consensus/", "consensus"),
-    ("src/policy/", "policy"),
-    ("src/node/", "node"),
-    ("src/kernel/", "kernel"),
-    ("src/index/", "index"),
-    ("src/crypto/", "crypto"),
-    ("src/util/", "util"),
-    ("src/primitives/", "primitives"),
-    ("src/interfaces/", "interfaces"),
-    ("src/ipc/", "ipc"),
-    ("src/zmq/", "zmq"),
-    ("src/test/", "test"),
-    ("src/bench/", "bench"),
-    ("src/net_processing", "p2p"),
-    ("src/net", "p2p"),
-    ("src/addrman", "p2p"),
-    ("src/netaddress", "p2p"),
-    ("src/protocol", "p2p"),
-    ("src/headerssync", "p2p"),
-    ("src/txmempool", "mempool"),
-    ("src/txorphanage", "mempool"),
-    ("src/validation", "validation"),
-    ("src/chain", "validation"),
-    ("src/coins", "validation"),
-    ("src/txdb", "validation"),
-    ("src/pow", "consensus"),
-    ("src/dbwrapper", "storage"),
-    ("src/flatfile", "storage"),
-    ("src/init", "init"),
-    ("src/common/", "common"),
-    ("src/serialize", "serialization"),
-    ("src/streams", "serialization"),
-    ("src/http", "rpc"),
-    ("src/bitcoin-cli", "cli"),
-    ("src/psbt", "psbt"),
-    ("src/key", "keys"),
-    ("src/pubkey", "keys"),
-]
-
-
-def subsystem_for_path(path: str) -> str:
-    p = path.replace("\\", "/")
-    if not p.startswith("src/") and "/src/" in p:
-        p = "src/" + p.split("/src/", 1)[1]
-    for prefix, name in _SUBSYSTEM_RULES:
-        if p.startswith(prefix):
-            return name
-    return "other"
-
-
-def is_cpp_source(path: str) -> bool:
-    return path.endswith((".cpp", ".cc", ".cxx", ".h", ".hpp"))

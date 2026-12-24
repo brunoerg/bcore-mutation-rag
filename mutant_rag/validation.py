@@ -15,6 +15,7 @@ Outcome vocabulary (deliberately descriptive, not evaluative):
     killed           at least one selected test failed
     test_timeout     a selected test timed out
     survived         all selected tests passed
+    skipped          baseline failed to build or pass; mutant not run
     error            infrastructure failure (worktree creation, etc.)
 
 A `survived` mutant is NOT classified as useful, interesting or
@@ -34,6 +35,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 LOG_TAIL_CHARS = 8000
+# Baseline outcomes under which mutant outcomes are meaningful: it built, and its tests (if any) passed.
+BASELINE_OK = ("survived", "compiled")
+
 INTERPRETATION_NOTE = (
     "Statuses are mechanical outcomes. 'survived' means the selected tests passed; it does not imply "
     "the mutant is useful or non-equivalent."
@@ -124,6 +128,10 @@ def run_shell(cmd: str, cwd: Path, timeout: float, env_extra: dict[str, str],
 class WorktreeManager:
     def __init__(self, repo: Path, base: str, root: str | None, keep: bool):
         self.repo, self.base, self.keep = repo, base, keep
+        if root is not None:  # absolute, since git resolves worktree paths against the repo
+            root_dir = Path(root).expanduser().resolve()
+            root_dir.mkdir(parents=True, exist_ok=True)
+            root = str(root_dir)
         self.tmp = Path(tempfile.mkdtemp(prefix="mutant_rag_wt_", dir=root))
         self._n = 0
 
@@ -224,6 +232,11 @@ class Validator:
                 baseline = self._build_and_test(MutantValidation("baseline", "applied", worktree=str(wt)), wt, "")
                 if wt is not shared:
                     wtm.remove(wt)
+            if baseline is not None and baseline.status not in BASELINE_OK:
+                # Mutant outcomes mean nothing when the unmutated code already fails to build or pass.
+                reason = f"baseline {baseline.status}: fix the build/test commands or pass --no-baseline"
+                results = [MutantValidation(m.get("id", "?"), "skipped", error=reason) for m in selected]
+                selected = []
             for m in selected:
                 wt = None
                 try:

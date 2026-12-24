@@ -167,6 +167,73 @@ def test_strip_logging_handles_multiline_calls_and_literals():
     assert strip_logging(code) == "a(); \n  b(); \nc();"
     assert strip_logging("std::cerr << f(\";\") << x;\ny();") == "\ny();"
     assert strip_logging("foo.printf(1); MyLog(2);") == "foo.printf(1); MyLog(2);"
+    assert strip_logging('x("http://a"); // c') == 'x("http://a"); '  # `//` in a string is not a comment
+
+
+def same(project, old, new):
+    """(equal without comments and whitespace, equal without logging too), as postprocess compares."""
+    from mutant_rag.generation import _normalize_ws
+    from mutant_rag.profile import load_profile
+
+    p = load_profile(project)
+    if p.extractor.backend == "tree-sitter":
+        pytest.importorskip(f"tree_sitter_{p.extractor.grammar}")
+
+    def norm(code, strip):
+        if strip:
+            code = strip_logging(code, p.logging_call_pattern, extractor=p.extractor,
+                                 terminator=p.statement_terminator)
+        return _normalize_ws(code, p.extractor)
+
+    return norm(old, False) == norm(new, False), norm(old, True) == norm(new, True)
+
+
+CPP, RS, EX = "bitcoin-core", "rust-bitcoin", "exnode"
+
+
+@pytest.mark.parametrize("project, code, old, new", [
+    # Code after a logging call, on the same line or in the same statement.
+    (RS, 'fn f() { match x { Err(e) => eprintln!("bad"), Ok(v) => v + 1, } }', "v + 1", "v - 1"),
+    (RS, 'fn f() { match x { Err(e) => { println!("}") } Ok(v) => v + 1, } }', "v + 1", "v - 1"),
+    (EX, 'def f(c, y) do\n  if c, do: Logger.debug("x"), else: drop(y, 1)\nend', "1)", "2)"),
+    (EX, 'def f(y) do\n  g(fn -> Logger.debug "x"; drop(y, 1) end)\nend', "1)", "2)"),
+    (CPP, 'void f() { if (fprintf(o, "x") < 0) g(); }', "< 0", "<= 0"),
+    # These return their argument.
+    (RS, "fn f() { let y = dbg!(x + 1); }", "x + 1", "x - 1"),
+    (EX, "def f(a) do\n  y = IO.inspect(a + 1)\nend", "a + 1", "a - 1"),
+    # A `#` that starts no comment.
+    (EX, "def f(a, b) do\n  x = ~s(#{a} #{b + 1})\nend", "b + 1", "b - 1"),
+    (EX, "def f(a, b) do\n  x = ~r/a#b/; b + 1\nend", "b + 1", "b - 1"),
+    (EX, "def f(a, b) do\n  x = 'a#b' ++ [b + 1]\nend", "b + 1", "b - 1"),
+    (EX, "def f(b) do\n  x = [?#, ?\", b + 1]\nend", "b + 1", "b - 1"),
+    (EX, "def g(r), do: Enum.take(1..10//2, r)", "//2", "//3"),
+    # Comment openers and logging calls inside literals.
+    (RS, 'fn f<\'a>() { g("//", \'"\', r#"" //"#, x + 1); }', "x + 1", "x - 1"),
+    (CPP, """void f() { g('"', "//", x + 1); }""", "x + 1", "x - 1"),
+    (CPP, """void f() { g(R"(" //)", 1'000, x + 1); }""", "x + 1", "x - 1"),
+    (CPP, 'void f() { g("puts(", x + 1); }', "x + 1", "x - 1"),
+    (CPP, "void f() { LogPrintf(x; y = 1; }", "y = 1", "y = 2"),  # unbalanced: keep everything
+])
+def test_real_changes_are_not_taken_for_comments_or_logging(project, code, old, new):
+    assert code.count(old) == 1
+    assert same(project, code, code.replace(old, new)) == (False, False)
+
+
+@pytest.mark.parametrize("project, code, comment_only", [
+    (CPP, """void f() { switch (c) { case '"': f(); // OLD\n s = "z"; } }""", True),
+    (CPP, """void f() { a('\\'', "/*"); /* OLD */ b(1'000); }""", True),
+    (CPP, """void f() { LogPrintf("%s;)", ')', R"(")", OLD); g(); }""", False),
+    (RS, 'fn f<\'a>(c: &\'a str) { /// OLD\n g(\'"\'); }', True),
+    (RS, 'fn f() { g(r#"a"b"#); /* OLD */ h("é"); // OLD\n }', True),
+    (RS, 'fn f() { match x { Err(e) => eprintln!("OLD {}", \')\'), Ok(v) => v, } }', False),
+    (EX, "def f(a) do\n  x = [?\", a] # OLD\nend", True),
+    (EX, 'def f(a) do\n  Logger.debug("OLD #{g("x")}")\n  a\nend', False),
+    (EX, 'def f(a) do\n  Logger.debug "OLD", a: 1\n  a\nend', False),
+    (EX, "def f(a) do\n  IO.puts(OLD,\n    b)\n  a\nend", False),
+])
+def test_comment_and_logging_changes_are_recognized(project, code, comment_only):
+    assert "OLD" in code
+    assert same(project, code, code.replace("OLD", "NEW")) == (comment_only, True)
 
 
 def test_postprocess_rejects_logging_only(make_repo, examples):
